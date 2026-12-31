@@ -1,0 +1,795 @@
+% ---------------------------------------------------------------------------
+% Target journal: ACM Digital Threats: Research and Practice (DTRAP)
+% Template:       ACM large format (acmart, option acmlarge). Compiler: pdfLaTeX
+%
+% Version with author name (for the supervisor):
+\documentclass[acmlarge,nonacm]{acmart}
+% Anonymous version for double-blind submission: put % before the line above
+% and remove % from the next line. It hides name, affiliation and e-mail.
+% \documentclass[acmlarge,anonymous,review,nonacm]{acmart}
+% ---------------------------------------------------------------------------
+\usepackage{booktabs,array}
+\usepackage{algorithm,algpseudocode}
+\citestyle{acmnumeric}
+\newcommand{\feat}[1]{\textit{#1}}
+\setlength{\emergencystretch}{1.5em}
+
+\title[Robustness of Machine Learning Models for Phishing Website Detection]{Evaluating the Robustness of Machine Learning Models for Phishing Website Detection: Attacks, Defences and the Limits of Weak Evaluation}
+
+\author{Asad Ghaffar}
+\email{asadghaffar391@gmail.com}
+\affiliation{%
+  \institution{[Your University]}        % <-- fill in
+  \city{[City]}
+  \country{[Country]}}
+
+\begin{document}
+
+\begin{abstract}
+Machine learning classifiers that detect phishing websites from URL and page features reach high accuracy on clean data, but reported robustness depends on the attacker that is assumed in the evaluation. This paper evaluates eight classical classifiers and three defences on a cleaned version of the UCI Phishing Websites dataset, from which 5,206 duplicate rows and 64 pairs of rows with conflicting labels are removed. Four feature-space attackers of increasing strength change up to six attacker-controllable features. When the attacker may only copy the most common legitimate value of a feature, adversarial training on random perturbations appears effective and raises the mean recall from 40.3\% to 77.3\% in the wider attack scope. When the attacker may choose any value that occurs in the data, the recall of the same defended models falls to 0.0\%, which equals that of the undefended models. Adversarial training against the stronger attacker retains 67.5\% recall but increases the false-positive rate on clean data from 4.0\% to 16.2\%. Training only on features that the attacker cannot change retains 87.9\% recall at a cost of 6.5 percentage points of clean F1, yet this protection disappears when a single supposedly safe feature, the state of the TLS certificate, becomes controllable, and recall then falls to 16.7\%. The results show that weak attackers give a false sense of security, that the cost of a defence is hidden when only F1 is reported, and that robustness claims for phishing detectors hold only for the attacker that is tested.
+\end{abstract}
+
+\ccsdesc[500]{Security and privacy~Phishing}
+\ccsdesc[300]{Computing methodologies~Machine learning}
+\keywords{phishing detection, adversarial machine learning, evasion attacks, adversarial training, robustness evaluation}
+
+\maketitle
+
+\section{Introduction}\label{sec:intro}
+
+Phishing remains one of the most prevalent means by which attackers obtain credentials and other sensitive data, and industry reporting continues to record phishing attacks on a very large scale~\cite{apwg}. The attacks are also fast. A longitudinal measurement of large campaigns finds that the average campaign lasts only 21 hours from its start to its last victim and that at least 7.42\% of the visitors supply their credentials~\cite{oest}. Manual review and blacklists alone cannot react within such a period, and automated detectors therefore classify a website as phishing or legitimate on the basis of URL features, page content, third-party reputation data or screenshots~\cite{divakaran,safi}.
+
+Classical machine learning classifiers that operate on engineered features form an established part of this literature~\cite{liw,kulsurvey}. They are inexpensive to train and to execute, they do not require a reference list of brands, and tree-based models in particular remain competitive with deep learning on tabular data of moderate size~\cite{grin}. These classifiers are commonly assessed on a held-out test set drawn from the same distribution as the training data, which measures accuracy under benign conditions but not robustness against an adversary.
+
+Phishing is, however, an adversarial setting. The attacker controls the page that is classified and can alter parts of it at low cost, so a detector that performs well on clean data may fail on pages designed to evade it~\cite{real,gray}. Kulkarni et al.~\cite{kulkarni} demonstrate this for deployed detectors. Their tool, PhishOracle, embeds randomly selected phishing features into legitimate pages, and the generated pages reduce the recall of a stacking model~\cite{listack} from 98.32\% to 70.86\%, with further losses for VisualPhishNet~\cite{vpn} and Phishpedia~\cite{phishpedia}, whereas a detector based on a multimodal large language model~\cite{leemllm} is more robust but remains evadable.
+
+That study leaves several questions open. It evaluates one classical classifier, selects the embedded features at random rather than in response to the model, reports single values without repetition, and does not evaluate defences. The last two points matter because the apparent strength of a defence depends on the attacker used to test it: many defences that appear robust in their original evaluation fail against adaptive attackers~\cite{tramer}. A further concern is data quality, since duplicates and label errors in public benchmarks distort the comparison of models~\cite{barz,northcutt}.
+
+This paper addresses these questions in a controlled feature-space setting and is guided by five research questions. RQ1 asks how strongly the recall of different classical models degrades under bounded evasion. RQ2 asks how this degradation changes with the strength of the attacker. RQ3 asks whether defences remain effective when the attacker is stronger than the one assumed during their design. RQ4 asks what the defences cost on clean data, including false alarms. RQ5 asks which features are responsible for the vulnerability.
+
+The paper makes four contributions. First, it audits the UCI Phishing Websites dataset~\cite{uci}, quantifies its duplicates and conflicting labels, and evaluates on a cleaned version over ten random splits. Secondly, it compares eight classifiers under four attackers and shows that a small and easily overlooked assumption, namely the values that an attacker may assign to a feature, decides whether a defence appears to work. Thirdly, it evaluates random adversarial training, adaptive adversarial training and the removal of attacker-controllable features under identical conditions, reports false-positive rates and recall at a common operating point, and includes a control that separates the effect of adversarial examples from that of class balance. Fourthly, it tests the assumption behind feature removal by attacking the features that are supposed to be safe.
+
+The remainder of the paper is organised as follows. Section~\ref{sec:back} introduces the background and the motivation. Section~\ref{sec:lit} reviews the literature, and Section~\ref{sec:gap} derives the research gap. Section~\ref{sec:frame} presents the evaluation framework and the threat model, Section~\ref{sec:math} formalises the attackers, the defences and the metrics, and Section~\ref{sec:setup} describes the experimental setup. Section~\ref{sec:res} reports and discusses the results. Section~\ref{sec:lim} states the limitations, Section~\ref{sec:fut} outlines future work, and Section~\ref{sec:con} concludes the paper.
+
+\section{Background and Motivation}\label{sec:back}
+
+A feature-based phishing detector is a pipeline of two stages. The first stage extracts a fixed set of properties from a website, for example whether the domain name contains a hyphen, what share of the anchors point to another domain, or which kind of TLS certificate is presented. The second stage applies a trained classifier to the resulting vector. Rule-based extraction of this kind was introduced for phishing by Mohammad et al.~\cite{moh12}, whose rules assign each property a value that stands for legitimate, suspicious or phishing. The coarse coding makes the features easy to interpret and quick to compute, but it also means that a small change to a page can move a feature from one extreme to the other.
+
+Attacks on machine learning are conventionally divided into poisoning attacks, which manipulate the training data, and evasion attacks, which manipulate the input at test time~\cite{biggio}. Phishing corresponds naturally to the second category, because the attacker creates the input. Evasion is already routine in practice. An analysis of 112,005 phishing websites found that 35,067 of them used client-side cloaking, which shows benign content to automated crawlers~\cite{crawl}. Case studies from practice likewise indicate that real attackers prefer inexpensive changes to sophisticated optimisation~\cite{real}.
+
+The notion of a small perturbation that dominates research on images does not carry over to this setting. An image is altered imperceptibly so that a person does not notice the change, whereas nobody inspects the feature vector of a website. Kireev et al.~\cite{kireev} argue that the primary constraint for tabular data should be the cost of a change to the adversary and not its similarity to the original. The number of features that an attacker changes, and the set of features that can be changed at all, are therefore more meaningful constraints for phishing than a norm of the perturbation. This paper uses both.
+
+A second distinction concerns the space in which the attack is performed. A feature-space attack modifies the vector directly, whereas a problem-space attack modifies the object, here the website, from which the vector is computed~\cite{pierazzi}. Feature-space attacks permit controlled experiments with many models and defences, but some of the vectors that they produce may not correspond to any working page. The results of such attacks describe the vulnerability of the decision function and must be interpreted with this restriction in mind.
+
+The motivation for the present study arises from a detail that is rarely stated in evaluations of this kind, namely which values the attacker may assign. A plausible and seemingly generous choice is to let the attacker set a feature to the value that is most common among legitimate websites. The feature \feat{url\_\allowbreak of\_\allowbreak anchor} illustrates why this choice can be misleading. In the cleaned dataset its most common legitimate value is 0, which occurs in 1,680 of 2,766 legitimate rows but also in 849 of 2,955 phishing rows. The value 1 is less common among legitimate rows, with 1,067 occurrences, but it is rare among phishing rows, with only 123. The value 0 is thus about 2.1 times as frequent in the legitimate class as in the phishing class, and the value 1 about 9.3 times. An attacker who copies the most common legitimate value chooses the weaker of the two disguises. A defence that is evaluated only against this attacker is tested against a self-imposed restriction that a real adversary has no reason to respect.
+
+The consequence is practical. If a defence is adopted because of an evaluation with a restricted attacker, its operator will accept the cost of the defence without obtaining the protection that was reported. The study therefore treats the strength of the attacker as an experimental variable, holds the data, the models and the budget constant, and observes how the conclusions about the defences change.
+
+\section{Literature Review and Related Work}\label{sec:lit}
+
+Phishing detection based on machine learning uses URL features, HTML and content features and third-party features such as domain age or search-engine indexing, and recent surveys describe the breadth of these approaches~\cite{divakaran,safi,liw,kulsurvey}. Li et al.~\cite{listack} proposed a stacking model that combines gradient-boosted decision trees, XGBoost and LightGBM over URL and HTML features, and this is the classical detector that Kulkarni et al.~\cite{kulkarni} evaluate. Such detectors are fast and need no reference database, but every feature that is computed from the page or from the URL is, in principle, under the control of the attacker.
+
+Visual detectors follow a different principle and compare screenshots or logos with reference brands. VisualPhishNet~\cite{vpn} embeds screenshots with a triplet network, Phishpedia~\cite{phishpedia} identifies brands from logos, and PhishIntention~\cite{phishintention} adds an analysis of credential-taking intention. Language models have since been used to identify the targeted brand from page content~\cite{knowphish,leemllm}. These methods explain their decisions by naming the imitated brand, but they depend on the coverage of the reference list or on the knowledge of the language model and require more computation than a classifier over engineered features. The two families are therefore complementary, and the robustness of the inexpensive family remains relevant wherever it serves as a first filter.
+
+Public datasets shape the evaluation of feature-based detectors. The UCI Phishing Websites dataset~\cite{uci} contains 11,055 instances described by 30 features. Hannousse and Yahiouche~\cite{hann} noted that datasets of this kind hinder replication because the original URLs are absent and phishing sites are short-lived, and larger datasets such as PhiUSIIL~\cite{phiusiil} have since been published. Data quality has received less attention in this field than in others. Near-duplicates between training and test data have been documented for image benchmarks~\cite{barz}, as have label errors in widely used test sets~\cite{northcutt}. Kapoor and Narayanan~\cite{kapoor} compiled evidence of data leakage affecting 294 papers in 17 fields, and duplicates across partitions form one category of their taxonomy. For computer security, Arp et al.~\cite{arp} examined 30 papers from leading conferences and found that methodological pitfalls are widespread and can lead to unrealistic performance estimates.
+
+The robustness of phishing detectors has been examined from several directions. Apruzzese and Subrahmanian~\cite{gray} studied gray-box attacks in which the adversary modifies a small number of known features. Lee et al.~\cite{leerobust} analysed the robustness of phishing detection systems empirically, and Sabir et al.~\cite{sabir} generated adversarial URLs against URL classifiers. For visual detectors, Lee et al.~\cite{leelogo} perturbed brand logos, Hao et al.~\cite{hao} employed diffusion models, and Ji et al.~\cite{ji} evaluated visual-similarity detectors under image transformations. Studies of human perception examined whether evasive pages also deceive users~\cite{yuan,drag}, which matters because a page that evades the detector but alarms the victim is of little use to the attacker.
+
+Three studies are particularly close to the present one. Apruzzese et al.~\cite{space} formalised the evasion space of phishing website detectors and assessed 12 attacks with statistical validation, and Yuan et al.~\cite{multispace} extended this work. The extended study distinguishes perturbations of the website from perturbations of its features, evaluates 18 detectors, including variants made robust by the removal of features, and reports that realistic attacks cause modest but significant degradation whereas perturbations in several spaces at once can reduce detection almost completely. Allagan et al.~\cite{allagan} analysed four classifiers on the same UCI dataset with a cost model for feature changes and reported that a median cost of two units suffices for evasion and that most successful evasions concentrate on three features. That study did not evaluate adversarial training and, according to its description, considered an attacker who only removes phishing indicators.
+
+The most widely studied general defence is adversarial training, which augments the training data with adversarial examples within a min--max formulation~\cite{madry}. Its transfer to tree models is not immediate, because their piecewise-constant scores provide no gradient. Kantchelian et al.~\cite{kant} computed optimal evasions of tree ensembles with a mixed-integer program, found them consistently brittle in comparison with other classifiers on the task that they studied, and hardened a boosted model by adding evading instances at each boosting round. Later work integrated robustness into the induction of the tree itself, through robust splitting criteria~\cite{chen}, through an upper bound on the robust loss of boosted trees~\cite{andri}, and through an explicit model of the attacker during training~\cite{treant}. Defences specific to phishing include synthetic data from adversarial autoencoders~\cite{shirazi} and auxiliary graph autoencoders~\cite{gao}.
+
+A parallel line of research concerns the evaluation of defences rather than their design. Athalye et al.~\cite{athalye} showed that seven of nine non-certified defences accepted at one conference relied on obfuscated gradients, which cause an attack to fail for reasons unrelated to robustness. Tram\`er et al.~\cite{tramer} circumvented thirteen published defences with attacks that were adapted to each of them. In the phishing domain, Sabir et al.~\cite{sabir} reported that adversarial training did not significantly improve the URL detectors that they studied. These studies establish that the failure of one particular attack is weak evidence of robustness, a point that has so far been demonstrated mainly for neural networks and images.
+
+Realism is the counterpart of attack strength. Pierazzi et al.~\cite{pierazzi} emphasised that attacks in feature space need not correspond to realisable objects in the problem space, and Simonetto et al.~\cite{simonetto} proposed a framework that generates adversarial examples which satisfy given domain constraints. Dyrmishi et al.~\cite{dyrmishi} examined whether training on unrealistic examples protects against realistic attacks in text classification, botnet detection and malware detection, and obtained a mixed answer: in some cases the unrealistic examples were as effective as realistic ones, and in others they offered only limited improvement. An evaluation should thus be explicit about both the strength and the feasibility of its attacker.
+
+Table~\ref{tab:cmp} summarises how the present study relates to the closest earlier work. Two patterns are visible. Studies with real pages offer the greatest realism but evaluate few defences, because every condition requires new pages. Studies in feature space permit systematic comparison but have so far fixed the attacker and varied the detector. The present study takes the opposite view: it fixes the detectors and the data and varies the attacker.
+
+\begin{table}[tbp]
+\centering\small\setlength{\tabcolsep}{4.5pt}
+\caption{Comparison of the Present Study with the Closest Earlier Studies}\label{tab:cmp}
+\begin{tabular}{>{\raggedright\arraybackslash}p{\dimexpr 0.154\linewidth-2\tabcolsep\relax}>{\raggedright\arraybackslash}p{\dimexpr 0.166\linewidth-2\tabcolsep\relax}>{\raggedright\arraybackslash}p{\dimexpr 0.166\linewidth-2\tabcolsep\relax}>{\raggedright\arraybackslash}p{\dimexpr 0.151\linewidth-2\tabcolsep\relax}>{\raggedright\arraybackslash}p{\dimexpr 0.123\linewidth-2\tabcolsep\relax}>{\raggedright\arraybackslash}p{\dimexpr 0.135\linewidth-2\tabcolsep\relax}>{\raggedright\arraybackslash}p{\dimexpr 0.105\linewidth-2\tabcolsep\relax}}
+\toprule
+Study & Detectors & Attack & Defences & Data & Repetition & Real pages \\
+\midrule
+Kulkarni et al.~\cite{kulkarni} & Stack, VisualPhishNet, Phishpedia, LLM pipeline & Generated pages with random features & None & Self-collected pages & Single values & Yes, with user study \\
+Apruzzese et al.~\cite{space} & Classifiers on URL and HTML features & 12 evasion attacks in several spaces & Removal of features & Zenodo and $\delta$Phish & Repeated, with statistical tests & Partly \\
+Yuan et al.~\cite{multispace} & 18 detectors from three algorithms & Website-space, feature-space and combined & Removal of features & Zenodo and $\delta$Phish & 50 repetitions, \emph{t} tests & Partly \\
+Allagan et al.~\cite{allagan} & Four classical models & Minimal-cost feature changes & None & UCI & One stratified split & No \\
+Present study & Eight classical models & Four feature-space attackers of increasing strength & Two forms of adversarial training; removal of features & UCI, cleaned & Ten splits, corrected intervals & No \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Research Gap}\label{sec:gap}
+
+The reviewed literature establishes that phishing detectors can be evaded and that defences must be tested adaptively. It does not, however, combine these two insights for classical feature-based detectors. Four gaps follow, and Table~\ref{tab:gap} relates each of them to the element of the present study that addresses it.
+
+The first gap concerns breadth. The study that motivates this work~\cite{kulkarni} includes a single classical model, so it remains unclear whether the observed degradation is a property of that model or of the approach. The second gap concerns the attacker. Existing evaluations specify which features may be changed and how many, but seldom discuss which values may be assigned, and no study known to the author varies this assumption while everything else is held constant. The third gap concerns the assessment of defences. The effect of adversarial training on this type of detector has not been separated from the change in class balance that it introduces, and its cost is commonly summarised by accuracy or F1, which can conceal an increase in false alarms. Feature removal, the principal alternative, rests on the assumption that the remaining features are out of reach, and this assumption is usually stated and not tested. The fourth gap concerns the data. The UCI dataset is used widely, but a study on the same data~\cite{allagan} does not state whether duplicates were handled.
+
+These gaps are connected. An evaluation that uses a restricted attacker, reports only F1 and retains duplicate rows can be internally correct and still support a misleading conclusion about a defence. The contribution of this paper is accordingly not a new detector or a new defence but a controlled demonstration of how such conclusions arise and how they change when each assumption is relaxed.
+
+\begin{table}[tbp]
+\centering\small\setlength{\tabcolsep}{4.5pt}
+\caption{Research Gaps and the Corresponding Elements of This Study}\label{tab:gap}
+\begin{tabular}{>{\raggedright\arraybackslash}p{\dimexpr 0.208\linewidth-2\tabcolsep\relax}>{\raggedright\arraybackslash}p{\dimexpr 0.338\linewidth-2\tabcolsep\relax}>{\raggedright\arraybackslash}p{\dimexpr 0.362\linewidth-2\tabcolsep\relax}>{\raggedright\arraybackslash}p{\dimexpr 0.092\linewidth-2\tabcolsep\relax}}
+\toprule
+\multicolumn{1}{l}{Gap} & \multicolumn{1}{l}{State of the literature} & \multicolumn{1}{l}{Response in this study} & \multicolumn{1}{l}{RQ} \\
+\midrule
+Breadth of models & One classical model in the motivating study~\cite{kulkarni} & Eight models from seven families on identical splits & RQ1 \\
+Values available to the attacker & Set and number of features stated, assignable values rarely discussed & Typical-value and any-value attackers with equal budgets & RQ2, RQ5 \\
+Assessment of defences & Class balance not separated; cost given as accuracy or F1; safe features assumed & Duplication control, FPR, recall at 5\% FPR, attack on the supposedly safe features & RQ3, RQ4 \\
+Data quality & Handling of duplicates not stated for the same data~\cite{allagan} & Audit, removal of duplicates and conflicts, ten splits & All \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Evaluation Framework and Threat Model}\label{sec:frame}
+
+The study followed a controlled design in feature space, and Fig.~\ref{fig:flow} shows the architecture of the evaluation framework. The framework consists of four layers. The data layer cleans the public dataset and produces stratified splits. The model layer trains every classifier once without a defence and once under each of four further training configurations. The attack layer modifies the phishing rows of the test partition with attackers of increasing strength. The evaluation layer computes clean performance, recall under attack, recall at a common false-positive rate and the uncertainty of the differences between defences.
+
+\begin{figure}[tbp]
+\centering\includegraphics[width=1.00\linewidth]{figures/fig_flow.pdf}
+\caption{Architecture of the evaluation framework. Arrows denote the flow of data between the four layers.}\label{fig:flow}
+\Description{Diagram with four layers from left to right: data layer, model layer, attack layer and evaluation layer.}
+\end{figure}
+
+The layers are separated deliberately. All models and defences share the same splits, all attackers operate on the same rows with the same budgets, and the attack layer interacts with a model only through its score. A difference between two cells of the experiment can therefore be attributed to the one factor that distinguishes them. The same separation allows a further attacker, defence or dataset to be added without changing the remaining layers. No phishing page was created, hosted or distributed at any stage.
+
+The threat model is described in terms of the goal, the capability and the knowledge of the attacker, following the established practice in adversarial machine learning~\cite{biggio}. The goal is evasion: the attacker operates a phishing website and wishes a deployed classifier to label it legitimate. The attacker does not poison the training data and does not alter the model. Legitimate websites are not modified, so the false-positive rate is unaffected by the attack and depends only on the defence.
+
+The capability of the attacker is limited in three ways: by the set of features that can be changed, by the number of changes and by the values that may be assigned. Two scopes define the set of features (Table~\ref{tab:scope}). The content scope comprises ten features of the page itself, which the operator of a website can edit directly. The content+URL scope adds eleven features of the URL, which an attacker who registers a new domain can choose. The remaining nine features describe certificates, registration, DNS, traffic and reputation and are initially assumed to be out of reach. The assignment of features to scopes is an interpretation by the author based on the published descriptions of the features~\cite{moh12}. Counting changes treats every feature as equally expensive, which is a simplification in comparison with cost-aware models~\cite{kireev}.
+
+\begin{table}[tbp]
+\centering\small\setlength{\tabcolsep}{4.5pt}
+\caption{Assignment of the 30 Features to Attacker Scopes}\label{tab:scope}
+\begin{tabular}{>{\raggedright\arraybackslash}p{\dimexpr 0.231\linewidth-2\tabcolsep\relax}>{\centering\arraybackslash}p{\dimexpr 0.108\linewidth-2\tabcolsep\relax}>{\raggedright\arraybackslash}p{\dimexpr 0.662\linewidth-2\tabcolsep\relax}}
+\toprule
+\multicolumn{1}{l}{Group} & \multicolumn{1}{c}{Features} & \multicolumn{1}{l}{Names} \\
+\midrule
+Content & 10 & \feat{url\_\allowbreak of\_\allowbreak anchor}, \feat{request\_\allowbreak url}, \feat{links\_\allowbreak in\_\allowbreak tags}, \feat{sfh}, \feat{submitting\_\allowbreak to\_\allowbreak email}, \feat{rightclick}, \feat{popupwindow}, \feat{iframe}, \feat{on\_\allowbreak mouseover}, \feat{favicon} \\
+URL (added in the content+URL scope) & 11 & \feat{having\_\allowbreak ip\_\allowbreak address}, \feat{url\_\allowbreak length}, \feat{shortining\_\allowbreak service}, \feat{having\_\allowbreak at\_\allowbreak symbol}, \feat{double\_\allowbreak slash\_\allowbreak redirecting}, \feat{prefix\_\allowbreak suffix}, \feat{having\_\allowbreak sub\_\allowbreak domain}, \feat{https\_\allowbreak token}, \emph{redirect}, \feat{abnormal\_\allowbreak url}, \emph{port} \\
+Assumed not controllable & 9 & \feat{sslfinal\_\allowbreak state}, \feat{domain\_\allowbreak registration\_\allowbreak length}, \feat{age\_\allowbreak of\_\allowbreak domain}, \feat{dnsrecord}, \feat{web\_\allowbreak traffic}, \feat{page\_\allowbreak rank}, \feat{google\_\allowbreak index}, \feat{links\_\allowbreak pointing\_\allowbreak to\_\allowbreak page}, \feat{statistical\_\allowbreak report} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The knowledge of the attacker increases over the four attackers listed in Table~\ref{tab:att}. The random attacker knows only the typical appearance of legitimate websites. The importance-guided attacker additionally has access to data from the same distribution and can estimate which features matter. The two score-based attackers can query the deployed model and observe its score, but do not see its parameters. This corresponds to a detector that is offered as a service and returns a confidence value, and it is a stronger assumption than access to labels alone.
+
+\begin{table}[tbp]
+\centering\small\setlength{\tabcolsep}{4.5pt}
+\caption{Capabilities and Knowledge of the Four Attackers}\label{tab:att}
+\begin{tabular}{>{\raggedright\arraybackslash}p{\dimexpr 0.185\linewidth-2\tabcolsep\relax}>{\raggedright\arraybackslash}p{\dimexpr 0.192\linewidth-2\tabcolsep\relax}>{\raggedright\arraybackslash}p{\dimexpr 0.215\linewidth-2\tabcolsep\relax}>{\raggedright\arraybackslash}p{\dimexpr 0.285\linewidth-2\tabcolsep\relax}>{\raggedright\arraybackslash}p{\dimexpr 0.123\linewidth-2\tabcolsep\relax}}
+\toprule
+\multicolumn{1}{l}{Attacker} & \multicolumn{1}{l}{Assignable values} & \multicolumn{1}{l}{Order of the changes} & \multicolumn{1}{l}{Knowledge required} & \multicolumn{1}{l}{Queries} \\
+\midrule
+Random & Typical value & Random & Typical legitimate values & None \\
+Importance-guided & Typical value & Feature importance & Data from the same distribution & None \\
+Typical-value & Typical value & Greedy on the score & Model score, surrogate & Up to 132 \\
+Any-value & Any observed value & Greedy on the score & Model score, surrogate & Up to 288 \\
+\bottomrule
+\end{tabular}
+\par\smallskip{\footnotesize Queries: upper bound per website for $k=6$ in the content+URL scope.\par}
+\end{table}
+
+The direction of the attack differs from that of PhishOracle~\cite{kulkarni}. PhishOracle starts from a legitimate page and embeds phishing features, whereas the attackers studied here start from a phishing website and hide its indicators. The two procedures therefore answer related but different questions. The first asks whether a detector recognises new phishing pages that resemble a legitimate original, and the second asks whether a phishing page that is currently detected can be made to escape detection.
+
+\section{Mathematical Formulation}\label{sec:math}
+
+Table~\ref{tab:not} lists the notation. Let $\mathbf{x}\in\{-1,0,1\}^{d}$ with $d=30$ denote the feature vector of a website and let $y\in\{0,1\}$ denote its label, where $y=1$ indicates phishing. A classifier supplies a phishing score $s(\mathbf{x})\in[0,1]$, and the decision rule is
+\begin{equation}\label{eq:dec}
+\hat{y}(\mathbf{x})=\mathbb{I}\left[s(\mathbf{x})>\tau\right],
+\end{equation}
+where $\mathbb{I}$ is the indicator function and $\tau=0.5$ unless stated otherwise. For the support vector machine, the score is the logistic function of the signed decision value.
+
+\begin{table}[tbp]
+\centering\small\setlength{\tabcolsep}{4.5pt}
+\caption{Principal Notation}\label{tab:not}
+\begin{tabular}{>{\raggedright\arraybackslash}p{\dimexpr 0.154\linewidth-2\tabcolsep\relax}>{\raggedright\arraybackslash}p{\dimexpr 0.362\linewidth-2\tabcolsep\relax}>{\raggedright\arraybackslash}p{\dimexpr 0.138\linewidth-2\tabcolsep\relax}>{\raggedright\arraybackslash}p{\dimexpr 0.346\linewidth-2\tabcolsep\relax}}
+\toprule
+\multicolumn{1}{l}{Symbol} & \multicolumn{1}{l}{Meaning} & \multicolumn{1}{l}{Symbol} & \multicolumn{1}{l}{Meaning} \\
+\midrule
+$\mathbf{x},\,y$ & Feature vector and label & $T_{k}$ & Attack with budget $k$ \\
+$s(\mathbf{x}),\,\tau$ & Phishing score and threshold & $R_{k}$ & Recall under attack \\
+$M,\,\bar{M}$ & Controllable and remaining features & $\Lambda_{j}(a)$ & Class ratio of value $a$ \\
+$V_{j},\,v_{j}$ & Observed values and typical value & $D$ & Training partition \\
+$A$ & Action set of the attacker & $\pi$ & Share of phishing websites \\
+$B_{k}(\mathbf{x};A)$ & Vectors reachable with $k$ actions & $\delta_{i}$ & Difference in recall in split $i$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The set $M\subseteq\{1,\dots,d\}$ contains the indices of the attacker-controllable features, and $V_{j}$ denotes the set of values that feature $j$ takes in the training partition. The options of an attacker are described by an action set $A$ of pairs $(j,a)$, where $(j,a)\in A$ means that feature $j\in M$ may be set to the value $a$. With $\mathbf{x}[j\leftarrow a]$ for the vector obtained from $\mathbf{x}$ by setting its $j$-th entry to $a$, let $B_{k}(\mathbf{x};A)$ denote all vectors that can be reached from $\mathbf{x}$ by at most $k$ actions on distinct features. An optimal attacker with budget $k$ then solves
+\begin{equation}\label{eq:opt}
+\mathbf{x}^{*}=\operatorname*{arg\,min}_{\mathbf{z}\in B_{k}(\mathbf{x};A)}\, s(\mathbf{z}).
+\end{equation}
+
+The first three attackers may only assign the legitimate-typical value
+\begin{equation}\label{eq:typ}
+v_{j}=\operatorname*{arg\,max}_{a\in V_{j}}\,\left|\{i: y_{i}=0,\; x_{ij}=a\}\right|,
+\end{equation}
+that is, the most frequent value of feature $j$ among the legitimate rows of the training partition. Their action set is $A_{\mathrm{typ}}=\{(j,v_{j}): j\in M\}$. The any-value attacker uses $A_{\mathrm{any}}=\{(j,a): j\in M,\; a\in V_{j}\}$. Since $v_{j}\in V_{j}$, it follows that $A_{\mathrm{typ}}\subseteq A_{\mathrm{any}}$.
+
+The size of $B_{k}(\mathbf{x};A)$ grows combinatorially with $k$, and optimal evasion of tree ensembles is known to be computationally hard in general~\cite{kant}. Both score-based attackers therefore use the greedy search in Algorithm~\ref{alg:greedy}. At step $t$ the search selects
+\begin{equation}\label{eq:greedy}
+(j_{t},a_{t})=\operatorname*{arg\,min}_{(j,a)\in A,\; j\notin C_{t-1}}\, s\left(\mathbf{x}^{(t-1)}[j\leftarrow a]\right),
+\end{equation}
+where $\mathbf{x}^{(t-1)}$ is the vector after $t-1$ steps and $C_{t-1}$ is the set of features already changed. The change is applied only if it lowers the score, so that the attacker never assists the detector.
+
+The search requires one refinement. A fully grown decision tree returns only the scores 0 and 1, so that no single change may lower the score although a combination of changes would. The attack then stops for reasons that have nothing to do with robustness, which is the discrete analogue of the obfuscated gradients described by Athalye et al.~\cite{athalye}. When no change lowers the score, both score-based attackers therefore accept a change that keeps the score equal and lowers the score $g$ of a surrogate, for which a logistic regression trained on the training partition was used.
+
+\begin{algorithm}[tbp]
+\caption{Greedy Score-Based Evasion with Surrogate Tie-Breaking}\label{alg:greedy}
+\begin{algorithmic}[1]
+\Require phishing row $\mathbf{x}$, action set $A$, budget $k$, model score $s$, surrogate score $g$
+\Ensure modified row $\mathbf{z}$
+\State $\mathbf{z}\gets\mathbf{x}$; $C\gets\emptyset$
+\For{$t=1,\dots,k$}
+\State $Q\gets\{(j,a)\in A: j\notin C,\; z_{j}\neq a\}$; \textbf{if} $Q=\emptyset$ \textbf{then break}
+\State $s_{\min}\gets\min_{(j,a)\in Q}s(\mathbf{z}[j\leftarrow a])$
+\State $Q'\gets$ actions in $Q$ that attain $s_{\min}$
+\State $(j,a)\gets$ action in $Q'$ with the lowest $g(\mathbf{z}[j\leftarrow a])$
+\If{$s_{\min}<s(\mathbf{z})$ \textbf{or} ($s_{\min}=s(\mathbf{z})$ \textbf{and} $g(\mathbf{z}[j\leftarrow a])<g(\mathbf{z})$)}
+\State $\mathbf{z}\gets\mathbf{z}[j\leftarrow a]$; $C\gets C\cup\{j\}$
+\Else
+\State \textbf{break}
+\EndIf
+\EndFor
+\State \Return $\mathbf{z}$
+\end{algorithmic}
+\end{algorithm}
+
+Three properties of this formulation support the interpretation of the experiments. The first concerns the action set. Let $R_{k}^{*}(A)$ denote the recall that remains under the optimal attacker in \eqref{eq:opt}. Because $A\subseteq A'$ implies $B_{k}(\mathbf{x};A)\subseteq B_{k}(\mathbf{x};A')$, a larger action set can only lower the attainable minimum of the score, and hence
+\begin{equation}\label{eq:mono}
+A\subseteq A' \;\Rightarrow\; R_{k}^{*}(A')\le R_{k}^{*}(A).
+\end{equation}
+
+An evaluation with a restricted action set therefore overestimates robustness or, at best, leaves it unchanged. The inequality holds for optimal attackers. For the greedy search it is not guaranteed, but it held for the any-value and typical-value attackers in every configuration of this study at $k=6$.
+
+The second property explains where the restriction is most harmful. If $x_{j}=v_{j}$ for a row, the typical-value attacker has no effective action on feature $j$. If this is the case for all phishing rows, feature $j$ makes no contribution to the measured vulnerability, however strongly the model relies on it. The typical value maximises the frequency within the legitimate class, whereas the usefulness of a value as a disguise depends on how much more frequent it is in the legitimate class than in the phishing class. A simple measure of this is the ratio
+\begin{equation}\label{eq:lr}
+\Lambda_{j}(a)=\frac{P(x_{j}=a\mid y=0)}{P(x_{j}=a\mid y=1)},
+\end{equation}
+and the value that maximises $\Lambda_{j}$ need not be $v_{j}$.
+
+The third property concerns the quality of the search. For logistic regression, the score is an increasing function of $\mathbf{w}^{\top}\mathbf{x}+b$ with weight vector $\mathbf{w}$ and intercept $b$, and the effect of an action is $w_{j}(a-x_{j})$, independent of all other actions. The greedy search selects the most negative effects in turn and is consequently optimal for this model, so its results for LR are exact and not merely approximate. For the other models the search is a heuristic, and the recall that it leaves is an upper bound on the recall under an optimal attacker with the same budget.
+
+The cost of the attack is modest. Each step evaluates at most one candidate per action in addition to the current vector, so an attack with budget $k$ requires at most $k(|A|+1)$ score queries per website. In the wider scope, $|A_{\mathrm{typ}}|=21$ and $|A_{\mathrm{any}}|=47$, which gives at most 132 and 288 queries for $k=6$. In the content scope the corresponding bounds are 66 and 144. The stronger attacker thus needs roughly twice as many queries, which is not a meaningful obstacle.
+
+Let $D$ denote the training partition. Random adversarial training (AT-R) complements every phishing row with a perturbed copy produced by the random attacker with a budget $\kappa$ drawn uniformly from $\{1,\dots,6\}$,
+\begin{equation}\label{eq:atr}
+D_{\mathrm{R}}=D\cup\{(T_{\kappa}(\mathbf{x}),1):(\mathbf{x},1)\in D\},
+\end{equation}
+where $T_{\kappa}$ denotes the attack. Adaptive adversarial training (AT-A) starts from the model trained on $D_{\mathrm{R}}$ and repeats two operations: the current model is attacked on the training partition with the any-value attacker, and the resulting rows are added before the model is retrained. Two rounds were used. The procedure approximates the min--max objective
+\begin{equation}\label{eq:minmax}
+\min_{\theta}\;\mathbb{E}_{(\mathbf{x},y)}\left[\max_{\mathbf{z}\in B_{k}(\mathbf{x};A_{\mathrm{any}})}\ell(s_{\theta}(\mathbf{z}),y)\right]
+\end{equation}
+of Madry et al.~\cite{madry} for the phishing class, where $\theta$ denotes the parameters of the model and $\ell$ the training loss; legitimate rows are not perturbed, because legitimate operators do not attempt evasion.
+
+The third defence uses non-manipulable features only (NM). The classifier is trained on the features outside $M$, so its score depends only on the components $\mathbf{x}_{\bar{M}}$ with indices in the complement $\bar{M}$. For every $\mathbf{z}\in B_{k}(\mathbf{x};A)$ it holds that $\mathbf{z}_{\bar{M}}=\mathbf{x}_{\bar{M}}$ and thus $s(\mathbf{z})=s(\mathbf{x})$. The recall of NM within the threat model equals its clean recall for every budget. This robustness follows from the assumption about $M$ and not from an experiment, and the assumption was therefore tested separately.
+
+The principal metric is the recall on the phishing rows of the test partition under an attack $T$ with budget $k$,
+\begin{equation}\label{eq:rec}
+R_{k}=\frac{1}{|P|}\sum_{\mathbf{x}\in P}\mathbb{I}\left[\hat{y}(T_{k}(\mathbf{x}))=1\right],
+\end{equation}
+where $P$ is the set of phishing test rows and $R_{0}$ is the clean recall. Precision, false-positive rate (FPR) and F1 are computed on the clean test partition. Because a defence can raise recall simply by predicting phishing more often, recall is also reported at a common FPR of 5\%, for which the threshold $\tau$ of each model is set from the scores of the legitimate test rows.
+
+The practical meaning of a false-positive rate depends on how rare phishing is among the inspected websites. If $\pi$ denotes this share, the probability that an alarm is correct follows from Bayes' theorem,
+\begin{equation}\label{eq:ppv}
+\mathrm{PPV}=\frac{\pi R_{0}}{\pi R_{0}+(1-\pi)\,\mathrm{FPR}}.
+\end{equation}
+
+Axelsson~\cite{axelsson} used the same argument to show that the false-alarm rate is the limiting factor of intrusion detection when attacks are rare.
+
+Defences are compared on the difference $\delta_{i}$ in recall averaged over the eight models within split $i$, which avoids treating models that share a split as independent observations. Since the training partitions of different splits overlap, the corrected resampled $t$ interval of Nadeau and Bengio~\cite{nadeau} is used,
+\begin{equation}\label{eq:ci}
+\bar{\delta}\pm t_{0.975,\,n-1}\sqrt{\left(\frac{1}{n}+\frac{n_{\mathrm{test}}}{n_{\mathrm{train}}}\right)\hat{\sigma}_{\delta}^{2}},
+\end{equation}
+where $n=10$ is the number of splits, $\hat{\sigma}_{\delta}^{2}$ is the sample variance of the differences and $n_{\mathrm{test}}/n_{\mathrm{train}}=0.25$. The second term under the root increases the variance estimate to account for the overlap, so the interval is wider than that of an ordinary paired $t$ test.
+
+\section{Experimental Setup}\label{sec:setup}
+
+The experiments used the UCI Phishing Websites dataset~\cite{uci}, which contains 11,055 rows described by 30 features that take the values $-$1, 0 or 1, together with a binary label. An audit showed that 5,206 rows were exact duplicates of another row, with identical features and label, and that 64 pairs of the remaining rows shared all features but carried opposite labels. All duplicates and both rows of every conflicting pair were removed, which left 5,721 rows (Table~\ref{tab:clean}). In a stratified 80/20 split of the original data, 65.6\% of the test rows also occurred in the training partition, which rewards memorisation. All results refer to the cleaned data unless stated otherwise.
+
+\begin{table}[tbp]
+\centering\small\setlength{\tabcolsep}{4.5pt}
+\caption{Effect of Cleaning on the UCI Phishing Websites Dataset}\label{tab:clean}
+\begin{tabular}{>{\raggedright\arraybackslash}p{\dimexpr 0.483\linewidth-2\tabcolsep\relax}>{\centering\arraybackslash}p{\dimexpr 0.172\linewidth-2\tabcolsep\relax}>{\centering\arraybackslash}p{\dimexpr 0.172\linewidth-2\tabcolsep\relax}>{\centering\arraybackslash}p{\dimexpr 0.172\linewidth-2\tabcolsep\relax}}
+\toprule
+\multicolumn{1}{l}{Stage} & \multicolumn{1}{c}{Rows} & \multicolumn{1}{c}{Phishing} & \multicolumn{1}{c}{Legitimate} \\
+\midrule
+Original dataset & 11,055 & 4,898 & 6,157 \\
+After removal of exact duplicates & 5,849 & 3,019 & 2,830 \\
+After removal of conflicting pairs & 5,721 & 2,955 & 2,766 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Cleaning also changed the class distribution. Phishing rows accounted for 44.3\% of the original data and for 51.7\% of the cleaned data, because duplicates were more frequent among legitimate rows. Removing both members of a conflicting pair is a conservative choice: the correct label cannot be determined from the features, and no classifier that uses only these features can classify both rows correctly.
+
+Eight classifiers were selected to cover the principal families of classical learning algorithms: a linear model, a single tree, bagged trees, boosted trees, a kernel method, a neural network and a stacked ensemble. They were logistic regression (LR), a decision tree (DT), a random forest (RF)~\cite{breiman} with 200 trees, a support vector machine (SVM) with a radial basis function kernel and $C=1$, a multilayer perceptron (MLP) with hidden layers of 64 and 32 units trained for at most 300 iterations, XGBoost (XGB)~\cite{xgb} with 200 trees, a maximum depth of six and a learning rate of 0.1, LightGBM (LGBM)~\cite{lgbm} with 200 trees, and a stacking ensemble (Stack) of gradient boosting, XGBoost and LightGBM with a logistic-regression meta-learner, which follows the design of Li et al.~\cite{listack}. The implementations of scikit-learn~\cite{sklearn} and of the XGBoost and LightGBM libraries were used with default settings apart from those listed. No hyperparameters were tuned, so that no defence benefited from a larger tuning effort than another.
+
+Five training configurations were compared, and Table~\ref{tab:conf} gives their composition for one split. Adversarial training adds phishing rows only and hence shifts the class distribution towards phishing. To distinguish this side effect from the effect of the perturbations, a duplication control was trained on $D$ with every phishing row repeated without a perturbation. The control has the same size and the same class distribution as AT-R and differs from it only in the content of the added rows. Fig.~\ref{fig:conf} illustrates how the training sets are derived from one another.
+
+\begin{table}[tbp]
+\centering\small\setlength{\tabcolsep}{4.5pt}
+\caption{Composition of the Training Sets in One Split}\label{tab:conf}
+\begin{tabular}{>{\raggedright\arraybackslash}p{\dimexpr 0.208\linewidth-2\tabcolsep\relax}>{\raggedright\arraybackslash}p{\dimexpr 0.338\linewidth-2\tabcolsep\relax}>{\centering\arraybackslash}p{\dimexpr 0.100\linewidth-2\tabcolsep\relax}>{\centering\arraybackslash}p{\dimexpr 0.115\linewidth-2\tabcolsep\relax}>{\centering\arraybackslash}p{\dimexpr 0.123\linewidth-2\tabcolsep\relax}>{\centering\arraybackslash}p{\dimexpr 0.115\linewidth-2\tabcolsep\relax}}
+\toprule
+\multicolumn{1}{l}{Configuration} & \multicolumn{1}{l}{Added rows} & \multicolumn{1}{c}{Rows} & \multicolumn{1}{c}{Phishing} & \multicolumn{1}{c}{Phishing (\%)} & \multicolumn{1}{c}{Features} \\
+\midrule
+No defence & None & 4,576 & 2,364 & 51.7 & 30 \\
+Duplication control & Unmodified phishing rows & 6,940 & 4,728 & 68.1 & 30 \\
+AT-R & Randomly perturbed phishing rows & 6,940 & 4,728 & 68.1 & 30 \\
+AT-A & AT-R rows and two rounds of any-value attacks & 11,668 & 9,456 & 81.0 & 30 \\
+NM & None & 4,576 & 2,364 & 51.7 & 20 or 9 \\
+\bottomrule
+\end{tabular}
+\par\smallskip{\footnotesize NM uses 20 features in the content scope and nine in the content+URL scope.\par}
+\end{table}
+
+\begin{figure}[tbp]
+\centering\includegraphics[width=0.97\linewidth]{figures/fig_conf.pdf}
+\caption{Derivation of the five training configurations from one training partition.}\label{fig:conf}
+\Description{Diagram showing how the training partition D leads to the undefended model, NM, the duplication control, AT-R and, through two rounds of attack and retraining, AT-A.}
+\end{figure}
+
+Each configuration was evaluated on ten stratified 80/20 splits with budgets $k\in\{1,2,3,4,6\}$. The largest budget corresponds to 60\% of the features in the content scope and to 29\% in the content+URL scope. Importances for the importance-guided attacker were taken from a random forest with 100 trees trained on the same training partition. All perturbed training rows were derived from training rows only, and the test partition was used neither for training nor for the construction of the surrogate.
+
+Two additional analyses examined the assumptions of the study. First, the any-value attack in the content+URL scope was repeated with the feature \feat{prefix\_\allowbreak suffix} excluded, because this feature turned out to separate the classes in an unusual way. Secondly, the NM models of the content+URL scope were attacked on the nine features that they use, either with budgets of one to three changes on any of the nine features or with a change of the certificate feature alone. Results are reported as means and standard deviations over the splits. The comparison at a common FPR excludes DT, whose two-valued score does not permit such a threshold.
+
+\section{Results and Discussion}\label{sec:res}
+
+On clean data the undefended models reached a mean recall of 95.0\% at a false-positive rate of 4.0\% (Table~\ref{tab:cleanperf}). The differences between the models were small: mean recall lay between 92.4\% for LR and 96.4\% for Stack. Cleaning the dataset changed the F1 of LR from 91.6\% to 93.2\%, that of RF from 96.8\% to 96.6\% and that of XGB from 96.5\% to 96.7\%. The experiments therefore give no evidence that duplicates inflated the clean performance of these three models, despite the overlap of 65.6\% between training and test rows. This does not make cleaning superfluous. The two versions differ in class distribution and in the removal of contradictory rows as well as in leakage, so opposing effects may offset each other, and evaluation on cleaned data removes a bias whose direction cannot be known in advance.
+
+\begin{table}[tbp]
+\centering\small\setlength{\tabcolsep}{4.5pt}
+\caption{Clean Performance (\%) Averaged over the Eight Models (mean $\pm$ s.d. over 10 splits)}\label{tab:cleanperf}
+\begin{tabular}{llrrrr}
+\toprule
+\multicolumn{1}{l}{Scope} & \multicolumn{1}{l}{Defence} & \multicolumn{1}{c}{Recall} & \multicolumn{1}{c}{Precision} & \multicolumn{1}{c}{FPR} & \multicolumn{1}{c}{F1} \\
+\midrule
+Both & None & 95.0 $\pm$ 0.8 & 96.2 $\pm$ 0.8 & 4.0 $\pm$ 0.9 & 95.6 $\pm$ 0.5 \\
+Both & Duplication control & 95.9 $\pm$ 0.7 & 95.3 $\pm$ 0.7 & 5.1 $\pm$ 0.9 & 95.6 $\pm$ 0.4 \\
+Content & AT-R & 96.4 $\pm$ 0.6 & 93.5 $\pm$ 1.0 & 7.2 $\pm$ 1.1 & 94.9 $\pm$ 0.5 \\
+Content & AT-A & 97.2 $\pm$ 0.6 & 88.7 $\pm$ 1.6 & 13.4 $\pm$ 2.1 & 92.7 $\pm$ 0.8 \\
+Content & NM & 91.6 $\pm$ 1.1 & 92.6 $\pm$ 1.3 & 7.8 $\pm$ 1.5 & 92.1 $\pm$ 0.8 \\
+\midrule
+Content+URL & AT-R & 96.6 $\pm$ 0.5 & 93.3 $\pm$ 0.7 & 7.4 $\pm$ 0.8 & 94.9 $\pm$ 0.4 \\
+Content+URL & AT-A & 97.2 $\pm$ 0.6 & 86.6 $\pm$ 1.1 & 16.2 $\pm$ 1.5 & 91.6 $\pm$ 0.6 \\
+Content+URL & NM & 87.9 $\pm$ 1.2 & 90.4 $\pm$ 1.1 & 10.0 $\pm$ 1.3 & 89.1 $\pm$ 0.8 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Table~\ref{tab:base} and Fig.~\ref{fig:base} address RQ1 and show the recall of the undefended models under the two score-based attackers. Every model was vulnerable. The typical-value attacker reduced the mean recall to 73.4\% in the content scope and to 40.3\% in the content+URL scope. The any-value attacker was far stronger with the same budget and the same controllable features: it left 22.2\% in the content scope and 0.0\% in the content+URL scope. In the wider scope two changes were sufficient to reduce the recall of every model to 5.0\% or less.
+
+\begin{table}[tbp]
+\centering\small\setlength{\tabcolsep}{4.5pt}
+\caption{Recall (\%) of the Undefended Models Under the Two Score-Based Attackers (mean $\pm$ s.d. over 10 splits)}\label{tab:base}
+\begin{tabular}{llrrrrr}
+\toprule
+ &  & \multicolumn{1}{c}{No attack} & \multicolumn{1}{c}{Typical-value} & \multicolumn{3}{c}{Any-value} \\ \cmidrule(lr){5-7}
+\multicolumn{1}{l}{Scope} & \multicolumn{1}{l}{Model} & \multicolumn{1}{c}{$k=0$} & \multicolumn{1}{c}{$k=6$} & \multicolumn{1}{c}{$k=1$} & \multicolumn{1}{c}{$k=2$} & \multicolumn{1}{c}{$k=6$} \\
+\midrule
+Content & LR & 92.4 $\pm$ 1.3 & 75.8 $\pm$ 1.1 & 38.1 $\pm$ 2.1 & 6.8 $\pm$ 1.5 & 0.0 $\pm$ 0.0 \\
+Content & DT & 94.3 $\pm$ 1.4 & 63.1 $\pm$ 3.5 & 59.5 $\pm$ 2.2 & 32.8 $\pm$ 5.2 & 11.1 $\pm$ 4.2 \\
+Content & RF & 95.8 $\pm$ 0.6 & 79.4 $\pm$ 1.7 & 77.6 $\pm$ 1.7 & 62.2 $\pm$ 1.6 & 46.4 $\pm$ 3.4 \\
+Content & SVM & 93.4 $\pm$ 1.4 & 76.4 $\pm$ 1.8 & 53.9 $\pm$ 1.8 & 23.0 $\pm$ 2.1 & 1.4 $\pm$ 0.5 \\
+Content & MLP & 95.4 $\pm$ 1.0 & 65.7 $\pm$ 5.2 & 58.4 $\pm$ 5.0 & 24.3 $\pm$ 5.0 & 2.8 $\pm$ 2.0 \\
+Content & XGB & 96.2 $\pm$ 0.7 & 75.5 $\pm$ 2.2 & 72.9 $\pm$ 2.2 & 57.4 $\pm$ 3.2 & 39.5 $\pm$ 3.3 \\
+Content & LGBM & 96.2 $\pm$ 0.8 & 74.1 $\pm$ 1.8 & 71.8 $\pm$ 2.1 & 55.6 $\pm$ 2.6 & 34.7 $\pm$ 5.5 \\
+Content & Stack & 96.4 $\pm$ 0.7 & 77.6 $\pm$ 1.8 & 74.7 $\pm$ 2.1 & 59.5 $\pm$ 3.4 & 41.6 $\pm$ 3.9 \\
+\midrule
+Content+URL & LR & 92.4 $\pm$ 1.3 & 42.9 $\pm$ 2.9 & 27.3 $\pm$ 1.9 & 0.0 $\pm$ 0.0 & 0.0 $\pm$ 0.0 \\
+Content+URL & DT & 94.3 $\pm$ 1.4 & 36.2 $\pm$ 6.1 & 0.0 $\pm$ 0.1 & 0.0 $\pm$ 0.0 & 0.0 $\pm$ 0.0 \\
+Content+URL & RF & 95.8 $\pm$ 0.6 & 44.7 $\pm$ 7.4 & 30.3 $\pm$ 10.1 & 0.0 $\pm$ 0.0 & 0.0 $\pm$ 0.0 \\
+Content+URL & SVM & 93.4 $\pm$ 1.4 & 46.2 $\pm$ 2.6 & 43.7 $\pm$ 2.3 & 5.0 $\pm$ 1.1 & 0.0 $\pm$ 0.0 \\
+Content+URL & MLP & 95.4 $\pm$ 1.0 & 29.4 $\pm$ 6.1 & 26.0 $\pm$ 8.2 & 2.2 $\pm$ 1.4 & 0.0 $\pm$ 0.0 \\
+Content+URL & XGB & 96.2 $\pm$ 0.7 & 41.5 $\pm$ 5.1 & 53.1 $\pm$ 1.9 & 1.2 $\pm$ 0.9 & 0.0 $\pm$ 0.0 \\
+Content+URL & LGBM & 96.2 $\pm$ 0.8 & 38.8 $\pm$ 5.8 & 52.5 $\pm$ 2.4 & 0.3 $\pm$ 0.2 & 0.0 $\pm$ 0.0 \\
+Content+URL & Stack & 96.4 $\pm$ 0.7 & 42.3 $\pm$ 5.5 & 53.3 $\pm$ 2.2 & 0.1 $\pm$ 0.1 & 0.0 $\pm$ 0.0 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[tbp]
+\centering\includegraphics[width=1.00\linewidth]{figures/fig_base.pdf}
+\caption{Recall of the undefended models as the attacker changes more features. The typical-value attacker (left) suggests moderate robustness that disappears under the any-value attacker (centre and right).}\label{fig:base}
+\Description{Three line charts of recall against number of changed features for eight models; recall falls to zero in the right panel.}
+\end{figure}
+
+The models differed in the content scope, where the tree ensembles RF, XGB, LGBM and Stack retained between 34.7\% and 46.4\% recall under the any-value attacker, whereas LR, SVM and MLP retained at most 2.8\%. A plausible explanation is that ensembles of trees combine the content features with other features through interactions, so that changing a content feature alone does not always reverse the decision, while a linear or smooth score accumulates the effect of each change. This interpretation was not tested directly. It is in any case of limited practical value, because the advantage of the ensembles disappeared completely in the wider scope. The results for LR are exact in the sense of the preceding formulation and confirm that the collapse is a property of the model and not of an approximate search.
+
+The stacking model, which resembles the classical detector evaluated by Kulkarni et al.~\cite{kulkarni}, was not an exception. The values are not directly comparable with the reduction from 98.32\% to 70.86\% reported there, because the data, the features and the direction of the attack differ, but both studies indicate that high clean recall does not imply robustness.
+
+The details of the search also mattered. Without the tie-breaking rule, the typical-value attacker left a recall of 71.2\% for DT in the content+URL scope, which would have made DT appear to be by far the most robust model. With the rule, the recall was 36.2\%. The apparent robustness was therefore a property of the attack, which stopped when the two-valued score of the tree did not change, and not a property of the model. An unexpectedly robust simple model should accordingly be treated as a reason to examine the attack.
+
+Table~\ref{tab:matrix} contains the central result and answers RQ2 and RQ3. Each row corresponds to a defence and each column to an attacker, and the attackers become stronger from left to right. For the undefended models in the content+URL scope, the recall fell from 63.4\% under the random attacker to 58.0\%, 40.3\% and 0.0\% under the three stronger attackers. Knowledge of the importances alone added little, whereas access to the score and, above all, the freedom to choose the value added much.
+
+\begin{table}[tbp]
+\centering\small\setlength{\tabcolsep}{4.5pt}
+\caption{Mean Recall (\%) over the Eight Models at $k=6$ for Every Combination of Defence and Attacker}\label{tab:matrix}
+\begin{tabular}{llrrrrr}
+\toprule
+\multicolumn{1}{l}{Scope} & \multicolumn{1}{l}{Defence} & \multicolumn{1}{c}{Random} & \multicolumn{1}{c}{Importance} & \multicolumn{1}{c}{Typical-value} & \multicolumn{1}{c}{Any-value} & \multicolumn{1}{c}{Any-value\dag{}} \\
+\midrule
+Content & None & 82.3 & 81.9 & 73.4 & 22.2 & -- \\
+Content & Duplication control & 84.4 & 84.0 & 76.2 & 22.5 & -- \\
+Content & AT-R & 97.8 & 97.9 & 89.0 & 28.4 & -- \\
+Content & AT-A & 96.8 & 96.9 & 93.7 & 87.3 & -- \\
+Content & NM & 91.6 & 91.6 & 91.6 & 91.6 & -- \\
+\midrule
+Content+URL & None & 63.4 & 58.0 & 40.3 & 0.0 & 4.1 \\
+Content+URL & Duplication control & 67.4 & 62.6 & 44.9 & 0.0 & 4.5 \\
+Content+URL & AT-R & 97.5 & 97.4 & 77.3 & 0.0 & 14.7 \\
+Content+URL & AT-A & 96.5 & 96.3 & 85.1 & 67.5 & 67.4 \\
+Content+URL & NM & 87.9 & 87.9 & 87.9 & 87.9 & 87.9 \\
+\bottomrule
+\end{tabular}
+\par\smallskip{\footnotesize \dag{} Any-value attacker that is not allowed to change \feat{prefix\_\allowbreak suffix}.\par}
+\end{table}
+
+Random adversarial training appeared highly successful when it was tested with the attacker that it was trained on: its mean recall against the random attacker was 97.8\% in the content scope and 97.5\% in the content+URL scope. Both values exceed the clean recall of the same models (96.4\% and 96.6\%). A phishing row that has been perturbed at random was thus easier to detect than an unmodified one, which suggests that the models learned to recognise the pattern left by the perturbation. Against the typical-value attacker AT-R still retained 89.0\% and 77.3\%, well above the undefended models.
+
+Against the any-value attacker the benefit vanished in the wider scope, where AT-R and the undefended models both retained 0.0\%, and was small in the content scope (28.4\% against 22.2\%). An evaluation limited to the first three attackers would have led to the conclusion that AT-R solves most of the problem. The last column of Table~\ref{tab:matrix} is therefore not a minor extension of the evaluation but reverses its conclusion. The ranking of the defences in the wider scope is consistent across the models (Table~\ref{tab:def}): for all eight, AT-R was below AT-A and AT-A was below NM.
+
+\begin{table}[tbp]
+\centering\small\setlength{\tabcolsep}{4.5pt}
+\caption{Recall (\%) of the Defended Models Under the Any-Value Attacker at $k=6$ (mean $\pm$ s.d. over 10 splits)}\label{tab:def}
+\begin{tabular}{lrrrrrr}
+\toprule
+ & \multicolumn{3}{c}{Content} & \multicolumn{3}{c}{Content+URL} \\ \cmidrule(lr){2-4} \cmidrule(lr){5-7}
+\multicolumn{1}{l}{Model} & \multicolumn{1}{c}{AT-R} & \multicolumn{1}{c}{AT-A} & \multicolumn{1}{c}{NM} & \multicolumn{1}{c}{AT-R} & \multicolumn{1}{c}{AT-A} & \multicolumn{1}{c}{NM} \\
+\midrule
+LR & 0.0 $\pm$ 0.0 & 81.0 $\pm$ 2.5 & 87.7 $\pm$ 0.9 & 0.0 $\pm$ 0.0 & 70.2 $\pm$ 2.9 & 84.1 $\pm$ 0.9 \\
+DT & 38.5 $\pm$ 15.9 & 74.7 $\pm$ 3.1 & 89.8 $\pm$ 1.3 & 0.0 $\pm$ 0.0 & 49.7 $\pm$ 3.8 & 87.2 $\pm$ 1.5 \\
+RF & 48.2 $\pm$ 2.6 & 92.4 $\pm$ 0.9 & 92.8 $\pm$ 1.0 & 0.0 $\pm$ 0.0 & 77.2 $\pm$ 2.4 & 88.4 $\pm$ 1.4 \\
+SVM & 2.4 $\pm$ 1.3 & 92.0 $\pm$ 1.6 & 90.6 $\pm$ 0.9 & 0.0 $\pm$ 0.0 & 81.6 $\pm$ 2.0 & 87.7 $\pm$ 1.1 \\
+MLP & 6.0 $\pm$ 3.4 & 79.0 $\pm$ 2.9 & 91.6 $\pm$ 2.2 & 0.0 $\pm$ 0.0 & 29.1 $\pm$ 6.1 & 88.6 $\pm$ 1.7 \\
+XGB & 45.2 $\pm$ 6.0 & 92.8 $\pm$ 1.6 & 93.7 $\pm$ 1.3 & 0.0 $\pm$ 0.0 & 73.9 $\pm$ 2.1 & 89.0 $\pm$ 1.4 \\
+LGBM & 42.1 $\pm$ 4.1 & 92.0 $\pm$ 1.2 & 93.0 $\pm$ 1.2 & 0.0 $\pm$ 0.0 & 73.4 $\pm$ 2.6 & 88.6 $\pm$ 1.4 \\
+Stack & 45.1 $\pm$ 4.6 & 94.5 $\pm$ 1.5 & 93.5 $\pm$ 1.3 & 0.0 $\pm$ 0.0 & 85.2 $\pm$ 2.5 & 89.7 $\pm$ 1.3 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Table~\ref{tab:feat} and Table~\ref{tab:lr} address RQ5 and explain the difference between the two score-based attackers. Table~\ref{tab:feat} reports the effect of a change of one feature in every phishing row. For \feat{prefix\_\allowbreak suffix}, which records whether the domain name contains a hyphen, the most frequent legitimate value is the value that every phishing row in the cleaned data already has. A typical-value attacker consequently never changes this feature, whereas the other value occurs only in legitimate rows, and assigning it reduced the recall by 51.5 percentage points on average. The features \feat{url\_\allowbreak of\_\allowbreak anchor} and \feat{sfh} showed the same pattern to a lesser degree, with decreases of 25.6 and 7.6 percentage points for the best value against 6.9 and $-$0.2 for the typical value.
+
+\begin{table}[tbp]
+\centering\small\setlength{\tabcolsep}{4.5pt}
+\caption{Decrease in Recall (Percentage Points) of the Undefended Models When One Feature Is Changed in Every Phishing Row}\label{tab:feat}
+\begin{tabular}{llrrr}
+\toprule
+\multicolumn{1}{l}{Feature} & \multicolumn{1}{l}{Group} & \multicolumn{1}{c}{Rows not at typical value (\%)} & \multicolumn{1}{c}{Typical value} & \multicolumn{1}{c}{Best value} \\
+\midrule
+\feat{prefix\_\allowbreak suffix} & URL & 0.0 & 0.0 & 51.5 \\
+\feat{url\_\allowbreak of\_\allowbreak anchor} & Content & 71.3 & 6.9 & 25.6 \\
+\feat{sfh} & Content & 14.1 & $-$0.2 & 7.6 \\
+\feat{links\_\allowbreak in\_\allowbreak tags} & Content & 66.1 & 2.5 & 3.8 \\
+\feat{having\_\allowbreak sub\_\allowbreak domain} & URL & 82.3 & 3.7 & 3.7 \\
+\feat{shortining\_\allowbreak service} & URL & 11.6 & $-$0.1 & 2.9 \\
+\feat{https\_\allowbreak token} & URL & 15.7 & $-$0.1 & 2.3 \\
+\feat{popupwindow} & Content & 21.4 & $-$0.1 & 2.1 \\
+\feat{abnormal\_\allowbreak url} & URL & 13.1 & $-$0.1 & 2.0 \\
+\feat{having\_\allowbreak ip\_\allowbreak address} & URL & 48.9 & 1.7 & 1.7 \\
+\bottomrule
+\end{tabular}
+\par\smallskip{\footnotesize Rows not at typical value: share of phishing rows. Negative entries denote an increase in recall.\par}
+\end{table}
+
+Table~\ref{tab:lr} relates these effects to the ratio $\Lambda_{j}$ of \eqref{eq:lr}, computed from the class frequencies of the cleaned dataset. For \feat{url\_\allowbreak of\_\allowbreak anchor} and \feat{sfh} the typical value is not the value with the highest ratio, and for \feat{sfh}, as for \feat{prefix\_\allowbreak suffix}, its ratio is even below one, which means that the typical value is more frequent among phishing rows than among legitimate rows. Setting \feat{sfh} to its typical value therefore makes a website slightly more suspicious, in agreement with the small negative entry in Table~\ref{tab:feat}. For \feat{links\_\allowbreak in\_\allowbreak tags} the ratios of the two values differ less, and so do the effects on recall. For \feat{having\_\allowbreak sub\_\allowbreak domain} the typical value already has the highest ratio, and the two attackers have the same effect. The ratio thus indicates, without any model, for which features a restriction to typical values will distort a robustness evaluation.
+
+\begin{table}[tbp]
+\centering\small\setlength{\tabcolsep}{4.5pt}
+\caption{Class Frequencies (\%) and Ratio $\Lambda_{j}$ of the Typical Value and of the Value with the Highest Ratio}\label{tab:lr}
+\begin{tabular}{lrrrrrrrr}
+\toprule
+ & \multicolumn{4}{c}{Typical value} & \multicolumn{4}{c}{Value with the highest ratio} \\ \cmidrule(lr){2-5} \cmidrule(lr){6-9}
+\multicolumn{1}{l}{Feature} & \multicolumn{1}{c}{Value} & \multicolumn{1}{c}{Legit.} & \multicolumn{1}{c}{Phish.} & \multicolumn{1}{c}{$\Lambda_{j}$} & \multicolumn{1}{c}{Value} & \multicolumn{1}{c}{Legit.} & \multicolumn{1}{c}{Phish.} & \multicolumn{1}{c}{$\Lambda_{j}$} \\
+\midrule
+\feat{prefix\_\allowbreak suffix} & $-$1 & 74.7 & 100.0 & 0.75 & 1 & 25.3 & 0.0 & $\infty$ \\
+\feat{url\_\allowbreak of\_\allowbreak anchor} & 0 & 60.7 & 28.7 & 2.11 & 1 & 38.6 & 4.2 & 9.27 \\
+\feat{sfh} & $-$1 & 62.1 & 85.9 & 0.72 & 1 & 26.8 & 7.1 & 3.76 \\
+\feat{links\_\allowbreak in\_\allowbreak tags} & 0 & 43.3 & 33.9 & 1.28 & 1 & 31.2 & 16.6 & 1.87 \\
+\feat{having\_\allowbreak sub\_\allowbreak domain} & 1 & 54.7 & 17.7 & 3.09 & 1 & 54.7 & 17.7 & 3.09 \\
+\feat{request\_\allowbreak url} & 1 & 68.1 & 44.0 & 1.55 & 1 & 68.1 & 44.0 & 1.55 \\
+\feat{sslfinal\_\allowbreak state} & 1 & 91.1 & 13.6 & 6.68 & 1 & 91.1 & 13.6 & 6.68 \\
+\bottomrule
+\end{tabular}
+\par\smallskip{\footnotesize Computed from the 5,721 rows of the cleaned dataset. The feature \feat{sslfinal\_\allowbreak state} is outside both scopes and is listed for the stress test.\par}
+\end{table}
+
+That domain names without a hyphen occur only among legitimate rows is a property of this dataset and may not hold for current phishing sites, so the analysis was repeated with \feat{prefix\_\allowbreak suffix} fixed. The any-value attacker then left 4.1\% for the undefended models and 14.7\% for AT-R in the content+URL scope, and the content scope does not contain this feature at all. The collapse of AT-R is therefore amplified by one feature but not caused by it alone. AT-A was hardly affected by the exclusion (67.4\% against 67.5\%), which suggests that it had learned not to rely on this feature.
+
+Adaptive adversarial training was considerably more robust. Fig.~\ref{fig:def} shows that AT-A retained 87.3\% recall in the content scope and 67.5\% in the content+URL scope against the any-value attacker. In the wider scope its curve had not levelled off at the largest budget: recall declined from 88.4\% at $k=1$ to 75.4\% at $k=3$ and 67.5\% at $k=6$. Larger budgets would probably reduce it further. The models also benefited unequally, with recall between 29.1\% for MLP and 85.2\% for Stack. AT-A should therefore be understood as raising the cost of evasion and not as preventing it.
+
+Table~\ref{tab:budget} expresses the same results from the perspective of the attacker and lists the smallest tested budget at which the mean recall of a model fell below 50\%, that is, at which a phishing website was more likely to escape than to be detected. Against the typical-value attacker in the wider scope the undefended models required between two and six changes, and no model with AT-R fell below this level within the tested budgets. Against the any-value attacker one or two changes sufficed for every undefended model and equally for every model with AT-R. AT-R moved the budget by at most one step of the tested values, for LR, RF, XGB and LGBM in the content scope and for SVM alone in the wider scope. Only AT-A changed it substantially: in the wider scope six of the eight models remained above 50\% at the largest budget, with MLP and DT as the exceptions.
+
+\begin{table}[tbp]
+\centering\small\setlength{\tabcolsep}{4.5pt}
+\caption{Smallest Tested Budget $k$ at Which the Mean Recall Fell Below 50\%}\label{tab:budget}
+\begin{tabular}{>{\raggedright\arraybackslash}p{\dimexpr 0.125\linewidth-2\tabcolsep\relax}>{\centering\arraybackslash}p{\dimexpr 0.133\linewidth-2\tabcolsep\relax}>{\centering\arraybackslash}p{\dimexpr 0.133\linewidth-2\tabcolsep\relax}>{\centering\arraybackslash}p{\dimexpr 0.102\linewidth-2\tabcolsep\relax}>{\centering\arraybackslash}p{\dimexpr 0.102\linewidth-2\tabcolsep\relax}>{\centering\arraybackslash}p{\dimexpr 0.102\linewidth-2\tabcolsep\relax}>{\centering\arraybackslash}p{\dimexpr 0.102\linewidth-2\tabcolsep\relax}>{\centering\arraybackslash}p{\dimexpr 0.102\linewidth-2\tabcolsep\relax}>{\centering\arraybackslash}p{\dimexpr 0.102\linewidth-2\tabcolsep\relax}}
+\toprule
+ & \multicolumn{2}{c}{Typical-value, Content+URL} & \multicolumn{3}{c}{Any-value, Content} & \multicolumn{3}{c}{Any-value, Content+URL} \\ \cmidrule(lr){2-3} \cmidrule(lr){4-6} \cmidrule(lr){7-9}
+\multicolumn{1}{l}{Model} & \multicolumn{1}{c}{None} & \multicolumn{1}{c}{AT-R} & \multicolumn{1}{c}{None} & \multicolumn{1}{c}{AT-R} & \multicolumn{1}{c}{AT-A} & \multicolumn{1}{c}{None} & \multicolumn{1}{c}{AT-R} & \multicolumn{1}{c}{AT-A} \\
+\midrule
+LR & 4 & $>$6 & 1 & 2 & $>$6 & 1 & 1 & $>$6 \\
+DT & 2 & $>$6 & 2 & 2 & $>$6 & 1 & 1 & 6 \\
+RF & 4 & $>$6 & 4 & 6 & $>$6 & 1 & 1 & $>$6 \\
+SVM & 6 & $>$6 & 2 & 2 & $>$6 & 1 & 2 & $>$6 \\
+MLP & 3 & $>$6 & 2 & 2 & $>$6 & 1 & 1 & 4 \\
+XGB & 4 & $>$6 & 3 & 4 & $>$6 & 2 & 2 & $>$6 \\
+LGBM & 3 & $>$6 & 3 & 4 & $>$6 & 2 & 2 & $>$6 \\
+Stack & 4 & $>$6 & 4 & 4 & $>$6 & 2 & 2 & $>$6 \\
+\bottomrule
+\end{tabular}
+\par\smallskip{\footnotesize Tested budgets: 1, 2, 3, 4 and 6. The entry $>$6 means that recall stayed at or above 50\% for all tested budgets. In the content scope the typical-value attacker left more than 50\% for every model.\par}
+\end{table}
+
+The budget also shows that AT-R could be harmful for small attacks. With a single change in the wider scope, the any-value attacker left 30.3\% recall for the undefended RF but only 4.3\% for RF with AT-R. A possible explanation is that random adversarial training teaches a model to distrust features that are often set to their typical value and thereby increases its reliance on features that the typical-value attacker never changes, among them \feat{prefix\_\allowbreak suffix}. The effect was not uniform, since SVM and MLP retained more recall with AT-R than without a defence at the same budget, and the explanation was not tested. It nevertheless shows that a defence can redistribute a vulnerability and not only reduce it.
+
+\begin{figure}[tbp]
+\centering\includegraphics[width=1.00\linewidth]{figures/fig_def.pdf}
+\caption{Mean recall over the eight models for the undefended models and the three defences. The curve of NM is flat by construction.}\label{fig:def}
+\Description{Four line charts of mean recall against number of changed features for two scopes and two attackers.}
+\end{figure}
+
+This robustness had a price that the F1 score conceals, which is the subject of RQ4. The clean F1 of AT-A was 2.9 and 4.0 percentage points below that of the undefended models in the two scopes, but the false-positive rate rose from 4.0\% to 13.4\% and 16.2\% (Table~\ref{tab:cleanperf}). Even AT-R, whose clean F1 was within 0.8 percentage points of the undefended models, raised the false-positive rate to 7.2\% and 7.4\%. F1 combines precision and recall, and the increase in recall that accompanies a shift towards phishing predictions compensates for much of the loss in precision on a test set with nearly balanced classes. The compensation does not carry over to deployment, where phishing is rare.
+
+The averages conceal differences between the models, which Table~\ref{tab:cost} reports for the content+URL scope. LR paid the highest price: its false-positive rate rose from 6.1\% to 12.3\% with AT-R and to 27.5\% with AT-A, and its F1 under AT-A fell by 7.3 percentage points. A linear score has no interactions with which to separate perturbed phishing rows from legitimate rows, so that it can accommodate them only by a shift of the entire boundary. For LR and SVM a considerable part of the increase already occurred in the duplication control, which indicates that these two models are sensitive to the class distribution itself. For the tree ensembles RF, XGB, LGBM and Stack the control changed the false-positive rate by about one percentage point at most, whereas AT-R roughly doubled it. LGBM offered the most favourable compromise among the models with AT-A, with the lowest false-positive rate (11.8\%) and the highest F1 (93.8\%), although its recall under attack was below that of several other models.
+
+\begin{table}[tbp]
+\centering\small\setlength{\tabcolsep}{4.5pt}
+\caption{False-Positive Rate (\%) and F1 (\%) of the Individual Models on Clean Data in the Content+URL Scope (mean over 10 splits)}\label{tab:cost}
+\begin{tabular}{lrrrrrrrrrr}
+\toprule
+ & \multicolumn{5}{c}{False-positive rate} & \multicolumn{5}{c}{F1} \\ \cmidrule(lr){2-6} \cmidrule(lr){7-11}
+\multicolumn{1}{l}{Model} & \multicolumn{1}{c}{None} & \multicolumn{1}{c}{Control} & \multicolumn{1}{c}{AT-R} & \multicolumn{1}{c}{AT-A} & \multicolumn{1}{c}{NM} & \multicolumn{1}{c}{None} & \multicolumn{1}{c}{Control} & \multicolumn{1}{c}{AT-R} & \multicolumn{1}{c}{AT-A} & \multicolumn{1}{c}{NM} \\
+\midrule
+LR & 6.1 & 10.6 & 12.3 & 27.5 & 9.4 & 93.2 & 92.9 & 92.3 & 85.9 & 87.2 \\
+DT & 5.6 & 5.2 & 7.9 & 14.4 & 9.4 & 94.5 & 94.4 & 94.1 & 91.6 & 88.9 \\
+RF & 2.8 & 3.8 & 5.6 & 15.3 & 10.3 & 96.6 & 96.6 & 96.0 & 92.3 & 89.3 \\
+SVM & 3.9 & 6.8 & 8.4 & 15.2 & 8.7 & 94.8 & 95.1 & 94.5 & 91.8 & 89.6 \\
+MLP & 5.1 & 4.5 & 8.1 & 13.8 & 10.3 & 95.3 & 95.3 & 94.5 & 92.4 & 89.3 \\
+XGB & 3.0 & 4.1 & 5.7 & 12.7 & 10.6 & 96.7 & 96.6 & 96.0 & 93.5 & 89.4 \\
+LGBM & 2.9 & 3.4 & 5.4 & 11.8 & 10.8 & 96.7 & 96.8 & 96.2 & 93.8 & 89.2 \\
+Stack & 3.0 & 2.4 & 5.8 & 18.7 & 10.4 & 96.8 & 96.8 & 96.1 & 91.3 & 89.9 \\
+\bottomrule
+\end{tabular}
+\par\smallskip{\footnotesize Control: duplication control.\par}
+\end{table}
+
+Table~\ref{tab:ppv} makes this point concrete by applying \eqref{eq:ppv} to the measured recall and false-positive rates. The shares $\pi$ of phishing are illustrative assumptions and not measurements. If one website in a hundred were a phishing website, 19.2\% of the alarms of the undefended models would be correct, compared with 11.7\% for AT-R, 5.7\% for AT-A and 8.2\% for NM in the content+URL scope. The false-positive rates of all configurations, including the undefended models, would be too high for unassisted blocking under this assumption, and the defences aggravate the problem. The comparison supports the use of such classifiers as a first filter that forwards suspicious websites to a more expensive analysis.
+
+\begin{table}[tbp]
+\centering\small\setlength{\tabcolsep}{4.5pt}
+\caption{Share of Correct Alarms (\%) Implied by the Clean Performance for Three Assumed Shares $\pi$ of Phishing Websites}\label{tab:ppv}
+\begin{tabular}{lrrrrr}
+\toprule
+\multicolumn{1}{l}{Configuration} & \multicolumn{1}{c}{Recall} & \multicolumn{1}{c}{FPR} & \multicolumn{1}{c}{$\pi=1\%$} & \multicolumn{1}{c}{$\pi=5\%$} & \multicolumn{1}{c}{$\pi=10\%$} \\
+\midrule
+None & 95.0 & 4.0 & 19.2 & 55.3 & 72.3 \\
+AT-R (Content+URL) & 96.6 & 7.4 & 11.7 & 40.7 & 59.2 \\
+AT-A (Content+URL) & 97.2 & 16.2 & 5.7 & 24.0 & 40.1 \\
+NM (Content+URL) & 87.9 & 10.0 & 8.2 & 31.6 & 49.4 \\
+\bottomrule
+\end{tabular}
+\par\smallskip{\footnotesize Calculated from the mean recall and FPR of the eight models without an attack. The shares are illustrative.\par}
+\end{table}
+
+The duplication control shows how much of the gain is due to class balance. Repeating the phishing rows without a perturbation raised the recall against the typical-value attacker from 40.3\% to 44.9\% in the content+URL scope, compared with 77.3\% for AT-R, so most but not all of the gain of AT-R against this attacker stems from the perturbed rows. The control also increased the false-positive rate only to 5.1\%, compared with 7.4\% for AT-R at the same class distribution. The additional false alarms of AT-R are therefore attributable mainly to the content of the added rows: phishing rows that have been given legitimate values lie close to genuine legitimate rows and move the decision boundary into the legitimate class. For AT-A no control of equal size was trained, so its false alarms cannot be decomposed in the same way.
+
+At a common false-positive rate of 5\% (Table~\ref{tab:fpr}) the advantage of the control disappeared (48.0\% against 49.1\%), while AT-R retained 71.6\%. The small gain of AT-R against the any-value attacker in the content scope also disappeared at this operating point (22.9\% against 30.7\% without a defence). The same comparison is unfavourable to AT-A: its recall against the any-value attacker was 72.6\% in the content scope and 36.9\% in the content+URL scope, compared with 86.8\% and 74.4\% for NM. Nearly half of the robustness of AT-A in the wider scope thus depended on its higher false-positive rate. Fig.~\ref{fig:trade} shows the resulting trade-off for the individual models. The models with AT-A are spread over a wide range of false-positive rates, with LR reaching 27.5\% in the wider scope, whereas the models with NM form a compact group.
+
+\begin{table}[tbp]
+\centering\small\setlength{\tabcolsep}{4.5pt}
+\caption{Mean Recall (\%) at a Common False-Positive Rate of 5\% (seven models, DT excluded, $k=6$)}\label{tab:fpr}
+\begin{tabular}{llrrrr}
+\toprule
+\multicolumn{1}{l}{Scope} & \multicolumn{1}{l}{Defence} & \multicolumn{1}{c}{No attack} & \multicolumn{1}{c}{Random} & \multicolumn{1}{c}{Typical-value} & \multicolumn{1}{c}{Any-value} \\
+\midrule
+Content & None & 95.9 & 86.7 & 79.0 & 30.7 \\
+Content & Duplication control & 95.9 & 86.5 & 78.2 & 29.0 \\
+Content & AT-R & 94.3 & 96.1 & 84.8 & 22.9 \\
+Content & AT-A & 91.4 & 89.4 & 83.9 & 72.6 \\
+Content & NM & 86.8 & 86.8 & 86.8 & 86.8 \\
+\midrule
+Content+URL & None & 95.9 & 69.8 & 49.1 & 0.0 \\
+Content+URL & Duplication control & 95.9 & 69.8 & 48.0 & 0.0 \\
+Content+URL & AT-R & 94.7 & 95.2 & 71.6 & 0.0 \\
+Content+URL & AT-A & 88.5 & 85.3 & 64.7 & 36.9 \\
+Content+URL & NM & 74.4 & 74.4 & 74.4 & 74.4 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[tbp]
+\centering\includegraphics[width=0.89\linewidth]{figures/fig_trade.pdf}
+\caption{False-positive rate on clean data against recall under the any-value attacker ($k=6$). Each point is one model.}\label{fig:trade}
+\Description{Two scatter plots of false-positive rate against recall for models without a defence, with AT-R, AT-A and NM.}
+\end{figure}
+
+Training only on features outside the attacker's scope gave 91.6\% recall in the content scope and 87.9\% in the content+URL scope for every attacker, at a cost of 3.5 and 6.5 percentage points of clean F1. Table~\ref{tab:stat} confirms that, apart from the effect of AT-R against the any-value attacker, the differences are large relative to the variation between splits. In the content scope the advantage of AT-R over no defence was 6.2 percentage points with a wide interval, and in the content+URL scope no difference was observed.
+
+\begin{table}[tbp]
+\centering\small\setlength{\tabcolsep}{4.5pt}
+\caption{Differences in Recall Between Defences at $k=6$ (percentage points; model average per split, 10 splits; corrected resampled $t$ interval)}\label{tab:stat}
+\begin{tabular}{lllrrr}
+\toprule
+\multicolumn{1}{l}{Scope} & \multicolumn{1}{l}{Attacker} & \multicolumn{1}{l}{Comparison} & \multicolumn{1}{c}{Mean} & \multicolumn{1}{c}{95\% interval} & \multicolumn{1}{c}{\emph{p}} \\
+\midrule
+Content & Typical-value & AT-R $-$ no defence & 15.5 & [13.8, 17.3] & $<$0.001 \\
+Content & Any-value & AT-R $-$ no defence & 6.2 & [2.4, 10.0] & 0.005 \\
+Content & Any-value & AT-A $-$ no defence & 65.1 & [62.8, 67.5] & $<$0.001 \\
+Content & Any-value & NM $-$ AT-A & 4.3 & [3.6, 5.0] & $<$0.001 \\
+\midrule
+Content+URL & Typical-value & AT-R $-$ no defence & 37.1 & [31.1, 43.0] & $<$0.001 \\
+Content+URL & Any-value & AT-R $-$ no defence & 0.0 & [0.0, 0.0] & -- \\
+Content+URL & Any-value & AT-A $-$ no defence & 67.5 & [65.6, 69.5] & $<$0.001 \\
+Content+URL & Any-value & NM $-$ AT-A & 20.4 & [18.7, 22.0] & $<$0.001 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The values for NM hold only if the remaining features are indeed out of reach, and Table~\ref{tab:stress} shows what happens if they are not. When the attacker could change the certificate feature \feat{sslfinal\_\allowbreak state} alone, the mean recall of the NM models in the content+URL scope fell from 87.9\% to 16.7\%. With any two of the nine features it fell to 0.5\%. The class frequencies explain the sensitivity: the most favourable value of the certificate feature occurs in 91.1\% of the legitimate rows but in only 13.6\% of the phishing rows, and with nine features left the classifier has little else to rely on.
+
+\begin{table}[tbp]
+\centering\small\setlength{\tabcolsep}{4.5pt}
+\caption{Recall (\%) of the NM Models (Content+URL Scope) When the Nine Supposedly Safe Features Are Attacked (mean $\pm$ s.d. over 10 splits)}\label{tab:stress}
+\begin{tabular}{lrrrrr}
+\toprule
+ & \multicolumn{1}{c}{No attack} & \multicolumn{1}{c}{\feat{sslfinal\_\allowbreak state} only} & \multicolumn{3}{c}{Any of the nine features} \\ \cmidrule(lr){4-6}
+\multicolumn{1}{l}{Model} &  &  & \multicolumn{1}{c}{$k=1$} & \multicolumn{1}{c}{$k=2$} & \multicolumn{1}{c}{$k=3$} \\
+\midrule
+LR & 84.1 $\pm$ 0.9 & 7.0 $\pm$ 1.1 & 6.3 $\pm$ 1.0 & 0.3 $\pm$ 0.2 & 0.0 $\pm$ 0.0 \\
+DT & 87.2 $\pm$ 1.5 & 17.4 $\pm$ 3.0 & 11.7 $\pm$ 3.0 & 0.5 $\pm$ 0.4 & 0.1 $\pm$ 0.2 \\
+RF & 88.4 $\pm$ 1.4 & 19.6 $\pm$ 3.3 & 14.5 $\pm$ 3.2 & 0.7 $\pm$ 0.4 & 0.0 $\pm$ 0.0 \\
+SVM & 87.7 $\pm$ 1.1 & 8.0 $\pm$ 1.7 & 6.7 $\pm$ 1.6 & 0.0 $\pm$ 0.0 & 0.0 $\pm$ 0.0 \\
+MLP & 88.6 $\pm$ 1.7 & 20.4 $\pm$ 4.1 & 16.3 $\pm$ 3.4 & 0.8 $\pm$ 0.3 & 0.1 $\pm$ 0.2 \\
+XGB & 89.0 $\pm$ 1.4 & 21.0 $\pm$ 2.9 & 16.0 $\pm$ 2.9 & 0.9 $\pm$ 0.5 & 0.1 $\pm$ 0.2 \\
+LGBM & 88.6 $\pm$ 1.4 & 21.0 $\pm$ 2.6 & 15.9 $\pm$ 2.7 & 0.6 $\pm$ 0.4 & 0.0 $\pm$ 0.0 \\
+Stack & 89.7 $\pm$ 1.3 & 19.5 $\pm$ 2.8 & 16.1 $\pm$ 2.7 & 0.2 $\pm$ 0.4 & 0.0 $\pm$ 0.0 \\
+\midrule
+Mean & 87.9 $\pm$ 1.2 & 16.7 $\pm$ 1.9 & 12.9 $\pm$ 1.9 & 0.5 $\pm$ 0.2 & 0.0 $\pm$ 0.0 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The assumption that a certificate is out of reach is not realistic: phishing sites obtain valid certificates from public certificate authorities~\cite{kim}, although the extraction rule of the feature also takes the issuer into account, so that a newly obtained certificate may not always yield the most favourable value. Removing the manipulable features thus moves the dependence of the model to a small number of remaining features and does not remove it. This agrees with the observation of Allagan et al.~\cite{allagan} that evasion on this dataset concentrates on a few features, among them the certificate state, irrespective of the classifier. The comparison also reveals a tension in the design of such a defence. The more features are declared manipulable and removed, the smaller the scope of the attacker becomes, but the more damaging is an error in that declaration.
+
+The findings can be related to earlier work in three respects. The failure of AT-R against a stronger attacker is consistent with the general experience that defences fail under adaptive evaluation~\cite{tramer,athalye}, and it shows that the same effect arises for classical models on a small tabular dataset and without any optimisation by gradients. It is also consistent with the limited benefit of adversarial training reported for URL detectors~\cite{sabir}. The contrast between AT-R and AT-A is also compatible with the mixed results of Dyrmishi et al.~\cite{dyrmishi}, in which the benefit of adversarial hardening depended on the examples used for it. The behaviour of NM extends the evaluation of feature removal by Yuan et al.~\cite{multispace}: feature removal withstood the attacks for which it was designed in both studies, but its protection is tied to the correctness of the threat model.
+
+Several implications follow for the evaluation of phishing detectors. A defence should be evaluated with attackers that are stronger than the one used to construct it, and the values that an attacker may assign should be stated explicitly together with the number of features. Random manipulation of features, which resembles the random selection in PhishOracle~\cite{kulkarni}, measures average-case and not worst-case behaviour. False-positive rates should be reported with every defence, because all adversarial training variants shifted the operating point. Finally, the choice of classifier mattered much less than the choice of features: in the wider scope no undefended model retained a useful recall. The nature of the features and the cost of changing them, rather than the learning algorithm, appear to limit the robustness that is achievable on this dataset.
+
+Table~\ref{tab:check} condenses these implications into elements that a robustness evaluation of a feature-based detector should report and states what would have been concluded in this study if the element had been omitted. The entries are not general laws, because they rest on one dataset. Each of them, however, corresponds to a decision that is often made implicitly, and each would have altered a conclusion of this paper. Most of the elements require only additional reporting. The exceptions are the stronger attacker and the stress test, which need further attack runs but no new data and, in the case of the stress test, no further training.
+
+\begin{table}[tbp]
+\centering\small\setlength{\tabcolsep}{4.5pt}
+\caption{Recommended Elements of a Robustness Evaluation and the Consequence of Omitting Them in This Study}\label{tab:check}
+\begin{tabular}{>{\raggedright\arraybackslash}p{\dimexpr 0.369\linewidth-2\tabcolsep\relax}>{\raggedright\arraybackslash}p{\dimexpr 0.431\linewidth-2\tabcolsep\relax}>{\raggedright\arraybackslash}p{\dimexpr 0.200\linewidth-2\tabcolsep\relax}}
+\toprule
+\multicolumn{1}{l}{Element} & \multicolumn{1}{l}{Conclusion if omitted} & \multicolumn{1}{l}{Evidence} \\
+\midrule
+Values that may be assigned to each feature & AT-R appears to retain 77.3\% recall in the wider scope & Table~\ref{tab:matrix} \\
+Attacker stronger than the one used in training & AT-R appears almost immune, with 97.5\% recall & Table~\ref{tab:matrix} \\
+Search that handles scores without local change & DT appears to be the most robust model, with 71.2\% recall & Text on Table~\ref{tab:base} \\
+False-positive rate and a common operating point & AT-A appears to cost only 4.0 points of F1 & Table~\ref{tab:cost}, Table~\ref{tab:fpr} \\
+Control for the class distribution & The whole effect of AT-R is attributed to the perturbations & Table~\ref{tab:matrix}, Table~\ref{tab:cost} \\
+Attack on the features assumed to be safe & NM appears robust at 87.9\% recall without reservation & Table~\ref{tab:stress} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+For the operation of a detector the results suggest a cautious use of each defence. AT-R alone cannot be recommended on the basis of these experiments, because it raised the false-positive rate without protecting against the stronger attacker in the wider scope. AT-A is an option where false alarms can be examined at low cost and the operating point can be adjusted. NM is preferable where the operator can justify, for each remaining feature, why an attacker cannot influence it, and where this justification is reviewed as the practices of attackers change. Table~\ref{tab:rq} summarises the answers to the research questions.
+
+\begin{table}[tbp]
+\centering\small\setlength{\tabcolsep}{4.5pt}
+\caption{Summary of the Answers to the Research Questions}\label{tab:rq}
+\begin{tabular}{>{\raggedright\arraybackslash}p{\dimexpr 0.262\linewidth-2\tabcolsep\relax}>{\raggedright\arraybackslash}p{\dimexpr 0.508\linewidth-2\tabcolsep\relax}>{\raggedright\arraybackslash}p{\dimexpr 0.231\linewidth-2\tabcolsep\relax}}
+\toprule
+\multicolumn{1}{l}{Question} & \multicolumn{1}{l}{Answer} & \multicolumn{1}{l}{Evidence} \\
+\midrule
+RQ1: degradation of the models & All eight models degraded; in the wider scope two changes left at most 5.0\% recall. & Table~\ref{tab:base}, Fig.~\ref{fig:base} \\
+RQ2: strength of the attacker & With equal budgets, mean recall in the wider scope ranged from 63.4\% (random) to 0.0\% (any-value). & Table~\ref{tab:matrix} \\
+RQ3: defences under a stronger attacker & AT-R lost its benefit in the wider scope; AT-A retained 67.5\%; NM retained 87.9\% only while its features were safe. & Table~\ref{tab:matrix}, Table~\ref{tab:def}, Table~\ref{tab:stress} \\
+RQ4: cost on clean data & FPR rose from 4.0\% to as much as 16.2\% (AT-A); NM cost up to 6.5 points of F1. & Table~\ref{tab:cleanperf}, Table~\ref{tab:ppv}, Table~\ref{tab:fpr} \\
+RQ5: responsible features & \feat{prefix\_\allowbreak suffix}, \feat{url\_\allowbreak of\_\allowbreak anchor} and \feat{sfh} within the scopes; \feat{sslfinal\_\allowbreak state} for NM. & Table~\ref{tab:feat}, Table~\ref{tab:lr}, Table~\ref{tab:stress} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Limitations}\label{sec:lim}
+
+The findings are subject to limitations that concern the attack, the data and the scope of the comparison. The attacks act on feature vectors, and it was not verified that every combination of values can be realised on a working page, which is the central concern of problem-space attacks~\cite{pierazzi}. Some features may be linked, so that a change of one alters another, and domain constraints of the kind studied by Simonetto et al.~\cite{simonetto} were not imposed. The recall under a realisable attack may therefore be higher than the values reported here. In the other direction, the search is a heuristic for all models except LR, and a stronger search could lower the recall further.
+
+The threat model simplifies the attacker. All changes are counted equally, although the registration of a new domain and the modification of an anchor differ in effort. The score-based attackers observe a confidence value, which a deployed detector may withhold, and attacks that use only the label were not evaluated. The features were assigned to the scopes by interpretation, and the stress test shows how strongly the result for NM depends on this assignment.
+
+The study uses a single dataset, which was donated in 2015 and has a fixed set of 30 coarse features. The absolute values should not be transferred to current traffic, and newer datasets~\cite{hann,phiusiil} should be examined. The behaviour of \feat{prefix\_\allowbreak suffix} illustrates that individual features may carry artefacts of the collection process. Because the original URLs are not included, neither the feature values nor the labels could be verified against the websites.
+
+The evaluation protocol has restrictions as well. The threshold for the common false-positive rate was set on the test partition and serves the comparison of defences, not the estimation of deployed performance. Random splits do not reproduce the temporal order in which phishing sites appear. Hyperparameters were not tuned, adaptive adversarial training was limited to two rounds, and learning algorithms with built-in robustness~\cite{chen,andri,treant} were not included. Visual detectors and language models were not evaluated, so no statement is made about them.
+
+\section{Future Work}\label{sec:fut}
+
+The limitations suggest several extensions, none of which has been carried out in this study. The most important is validation in the problem space. A tool such as PhishOracle~\cite{kulkarni} could be used in the reverse direction, that is, to modify synthetic phishing pages in a closed environment so that individual indicators are hidden, and to measure which feature changes survive extraction. This would show how much of the vulnerability in feature space is available to a real attacker.
+
+A second extension concerns the data. The experiment should be repeated on datasets that provide the original URLs and a larger number of features~\cite{hann,phiusiil}. Continuous features require a different definition of the admissible values, for example the range observed among legitimate websites, and would show whether the gap between the typical-value and the any-value attacker persists beyond coarse ternary coding. Datasets with collection dates would additionally permit a temporal evaluation.
+
+A third extension concerns the attacker. The equal weighting of changes could be replaced by a cost for each feature in monetary terms or in terms of effort, following cost-aware threat models for tabular data~\cite{kireev}. The budget would then state how much an evasion costs and not how many features it touches. Attackers that observe only the label, and exact attacks on tree ensembles~\cite{kant}, would bound the results from both sides.
+
+A fourth extension concerns the defences. Two directions appear promising in view of the present results. Adaptive adversarial training could be combined with explicit control of the false-positive rate, so that robustness is not obtained by shifting the operating point. Instead of being removed, manipulable features could be constrained, so that a legitimate value contributes only limited evidence of legitimacy, which may preserve accuracy without creating dependence on a few remaining features. Robust tree induction~\cite{chen,andri,treant} offers established baselines for both directions. A comparison with visual and language-model detectors under matched attackers would finally indicate how a fast feature-based filter and a slower content-based detector should be combined.
+
+\section{Conclusion}\label{sec:con}
+
+This paper evaluated eight classical classifiers and three defences for phishing website detection under feature-space attackers of increasing strength on a cleaned version of the UCI Phishing Websites dataset. Models, data, splits and budgets were held constant so that the influence of the assumed attacker could be isolated.
+
+The conclusion about a defence depended on the attacker. Random adversarial training raised the mean recall from 40.3\% to 77.3\% against an attacker who copies typical legitimate values, but had no effect in the wider scope against an attacker who may choose any value. Adaptive adversarial training retained 67.5\% recall against the stronger attacker but raised the false-positive rate from 4.0\% to 16.2\%. The removal of attacker-controllable features gave the highest recall within the threat model, yet a change of the certificate feature alone reduced it to 16.7\%. No evaluated defence was therefore both robust and inexpensive once its assumptions were relaxed.
+
+The study also identified the reason for the discrepancy. The value that is most common among legitimate websites is not necessarily the value that best distinguishes them from phishing websites, and an attacker restricted to the former overlooks the most effective disguises. This restriction is easily introduced without notice and leads to an overestimate of robustness.
+
+Robustness evaluations of phishing detectors should accordingly deduplicate the data, state which values an attacker may assign, include an attacker who is stronger than the one assumed by the defence, test the features that a defence regards as safe, and report false-positive rates. These steps require no additional data and only moderate computation, and they would make reported robustness a more reliable basis for the deployment of phishing detectors.
+
+\section*{Ethical Statement and Data Availability}
+
+The study used a public dataset and simulated attacks in feature space. No phishing page was created, hosted or distributed, and no human participants were involved. The dataset is publicly available~\cite{uci}. The experiment code and result files will be made available at [repository link to be added].
+
+\begin{thebibliography}{99}
+\bibitem{apwg} APWG, ``Phishing activity trends report, 1st quarter 2024,'' 2024. [Online]. Available: \url{https://docs.apwg.org/reports/apwg_trends_report_q1_2024.pdf}
+\bibitem{oest} A. Oest et al., ``Sunrise to sunset: Analyzing the end-to-end life cycle and effectiveness of phishing attacks at scale,'' in \emph{Proc. 29th USENIX Secur. Symp.}, 2020, pp. 361--377.
+\bibitem{divakaran} D. M. Divakaran and A. Oest, ``Phishing detection leveraging machine learning and deep learning: A review,'' \emph{IEEE Secur. Privacy}, vol. 20, no. 5, pp. 86--95, 2022.
+\bibitem{safi} A. Safi and S. Singh, ``A systematic literature review on phishing website detection techniques,'' \emph{J. King Saud Univ. Comput. Inf. Sci.}, vol. 35, no. 2, pp. 590--611, 2023, doi: 10.1016/j.jksuci.2023.01.004.
+\bibitem{liw} W. Li, S. Manickam, Y.-W. Chong, et al., ``A state-of-the-art review on phishing website detection techniques,'' \emph{IEEE Access}, vol. 12, pp. 187976--188012, 2024.
+\bibitem{kulsurvey} A. Kulkarni, V. Balachandran, and T. Das, ``Phishing webpage detection: Unveiling the threat landscape and investigating detection techniques,'' 2025, \emph{arXiv:2509.08424}.
+\bibitem{grin} L. Grinsztajn, E. Oyallon, and G. Varoquaux, ``Why do tree-based models still outperform deep learning on typical tabular data?'' in \emph{Adv. Neural Inf. Process. Syst. 35 (NeurIPS), Datasets Benchmarks Track}, 2022.
+\bibitem{real} G. Apruzzese, H. S. Anderson, S. Dambra, D. Freeman, F. Pierazzi, and K. Roundy, ```Real attackers don't compute gradients': Bridging the gap between adversarial ML research and practice,'' in \emph{Proc. IEEE Conf. Secure Trustworthy Mach. Learn. (SaTML)}, 2023, pp. 339--364.
+\bibitem{gray} G. Apruzzese and V. S. Subrahmanian, ``Mitigating adversarial gray-box attacks against phishing detectors,'' \emph{IEEE Trans. Dependable Secure Comput.}, vol. 20, no. 5, pp. 3753--3769, 2022.
+\bibitem{kulkarni} A. Kulkarni, V. Balachandran, D. M. Divakaran, and T. Das, ``From ML to LLM: Evaluating the robustness of phishing webpage detection models against adversarial attacks,'' \emph{Digit. Threats: Res. Pract.}, vol. 6, no. 2, Art. no. 10, 2025, doi: 10.1145/3737295.
+\bibitem{listack} Y. Li, Z. Yang, X. Chen, H. Yuan, and W. Liu, ``A stacking model using URL and HTML features for phishing webpage detection,'' \emph{Future Gener. Comput. Syst.}, vol. 94, pp. 27--39, 2019.
+\bibitem{vpn} S. Abdelnabi, K. Krombholz, and M. Fritz, ``VisualPhishNet: Zero-day phishing website detection by visual similarity,'' in \emph{Proc. ACM SIGSAC Conf. Comput. Commun. Secur. (CCS)}, 2020, pp. 1681--1698.
+\bibitem{phishpedia} Y. Lin et al., ``Phishpedia: A hybrid deep learning based approach to visually identify phishing webpages,'' in \emph{Proc. 30th USENIX Secur. Symp.}, 2021.
+\bibitem{leemllm} J. Lee, P. Lim, B. Hooi, and D. M. Divakaran, ``Multimodal large language models for phishing webpage detection and identification,'' in \emph{Proc. APWG Symp. Electron. Crime Res. (eCrime)}, 2024.
+\bibitem{tramer} F. Tram\`er, N. Carlini, W. Brendel, and A. Madry, ``On adaptive attacks to adversarial example defenses,'' in \emph{Proc. 34th Conf. Neural Inf. Process. Syst. (NeurIPS)}, 2020.
+\bibitem{barz} B. Barz and J. Denzler, ``Do we train on test data? Purging CIFAR of near-duplicates,'' \emph{J. Imaging}, vol. 6, no. 6, Art. no. 41, 2020, doi: 10.3390/jimaging6060041.
+\bibitem{northcutt} C. G. Northcutt, A. Athalye, and J. Mueller, ``Pervasive label errors in test sets destabilize machine learning benchmarks,'' in \emph{Proc. 35th Conf. Neural Inf. Process. Syst. (NeurIPS), Datasets Benchmarks Track}, 2021.
+\bibitem{uci} R. Mohammad and L. McCluskey, ``Phishing websites,'' UCI Machine Learning Repository, 2012, doi: 10.24432/C51W2X.
+\bibitem{moh12} R. M. Mohammad, F. Thabtah, and L. McCluskey, ``An assessment of features related to phishing websites using an automated technique,'' in \emph{Proc. Int. Conf. Internet Technol. Secured Trans. (ICITST)}, 2012.
+\bibitem{biggio} B. Biggio and F. Roli, ``Wild patterns: Ten years after the rise of adversarial machine learning,'' \emph{Pattern Recognit.}, vol. 84, pp. 317--331, 2018, doi: 10.1016/j.patcog.2018.07.023.
+\bibitem{crawl} P. Zhang et al., ``CrawlPhish: Large-scale analysis of client-side cloaking techniques in phishing,'' in \emph{Proc. IEEE Symp. Secur. Privacy (SP)}, 2021, pp. 1109--1124.
+\bibitem{kireev} K. Kireev, B. Kulynych, and C. Troncoso, ``Adversarial robustness for tabular data through cost and utility awareness,'' in \emph{Proc. Netw. Distrib. Syst. Secur. Symp. (NDSS)}, 2023.
+\bibitem{pierazzi} F. Pierazzi, F. Pendlebury, J. Cortellazzi, and L. Cavallaro, ``Intriguing properties of adversarial ML attacks in the problem space,'' in \emph{Proc. IEEE Symp. Secur. Privacy (SP)}, 2020, doi: 10.1109/SP40000.2020.00073.
+\bibitem{phishintention} R. Liu, Y. Lin, X. Yang, S. H. Ng, D. M. Divakaran, and J. S. Dong, ``Inferring phishing intention via webpage appearance and dynamics: A deep vision based approach,'' in \emph{Proc. 31st USENIX Secur. Symp.}, 2022.
+\bibitem{knowphish} Y. Li et al., ``KnowPhish: Large language models meet multimodal knowledge graphs for enhancing reference-based phishing detection,'' in \emph{Proc. 33rd USENIX Secur. Symp.}, 2024, pp. 793--810.
+\bibitem{hann} A. Hannousse and S. Yahiouche, ``Towards benchmark datasets for machine learning based website phishing detection: An experimental study,'' \emph{Eng. Appl. Artif. Intell.}, vol. 104, Art. no. 104347, 2021, doi: 10.1016/j.engappai.2021.104347.
+\bibitem{phiusiil} A. Prasad and S. Chandra, ``PhiUSIIL: A diverse security profile empowered phishing URL detection framework based on similarity index and incremental learning,'' \emph{Comput. Secur.}, vol. 136, Art. no. 103545, 2024, doi: 10.1016/j.cose.2023.103545.
+\bibitem{kapoor} S. Kapoor and A. Narayanan, ``Leakage and the reproducibility crisis in machine-learning-based science,'' \emph{Patterns}, vol. 4, no. 9, Art. no. 100804, 2023, doi: 10.1016/j.patter.2023.100804.
+\bibitem{arp} D. Arp et al., ``Dos and don'ts of machine learning in computer security,'' in \emph{Proc. 31st USENIX Secur. Symp.}, 2022, pp. 3971--3988.
+\bibitem{leerobust} J. Lee, P. Ye, R. Liu, D. M. Divakaran, and M. C. Chan, ``Building robust phishing detection system: An empirical analysis,'' in \emph{Proc. NDSS Workshop Meas., Attacks, Defenses Web (MADWeb)}, 2020.
+\bibitem{sabir} B. Sabir, M. A. Babar, R. Gaire, and A. Abuadbba, ``Reliability and robustness analysis of machine learning based phishing URL detectors,'' \emph{IEEE Trans. Dependable Secure Comput.}, 2022.
+\bibitem{leelogo} J. Lee, Z. Xin, M. N. P. See, K. Sabharwal, G. Apruzzese, and D. M. Divakaran, ``Attacking logo-based phishing website detectors with adversarial perturbations,'' in \emph{Proc. Eur. Symp. Res. Comput. Secur. (ESORICS)}, 2023, pp. 162--182.
+\bibitem{hao} Q. Hao, N. Diwan, Y. Yuan, G. Apruzzese, M. Conti, and G. Wang, ``It doesn't look like anything to me: Using diffusion model to subvert visual phishing detectors,'' in \emph{Proc. 33rd USENIX Secur. Symp.}, 2024, pp. 3027--3044.
+\bibitem{ji} F. Ji et al., ``Evaluating the effectiveness and robustness of visual similarity-based phishing detection models,'' in \emph{Proc. 34th USENIX Secur. Symp.}, 2025.
+\bibitem{yuan} Y. Yuan, Q. Hao, G. Apruzzese, M. Conti, and G. Wang, ```Are adversarial phishing webpages a threat in reality?' Understanding the users' perception of adversarial webpages,'' in \emph{Proc. ACM Web Conf.}, 2024, pp. 1712--1723.
+\bibitem{drag} A. Draganovic, S. Dambra, J. A. Iuit, K. Roundy, and G. Apruzzese, ```Do users fall for real adversarial phishing?' Investigating the human response to evasive webpages,'' in \emph{Proc. APWG Symp. Electron. Crime Res. (eCrime)}, 2023, pp. 1--14.
+\bibitem{space} G. Apruzzese, M. Conti, and Y. Yuan, ``SpacePhish: The evasion-space of adversarial attacks against phishing website detectors using machine learning,'' in \emph{Proc. 38th Annu. Comput. Secur. Appl. Conf. (ACSAC)}, 2022, pp. 171--185, doi: 10.1145/3564625.3567980.
+\bibitem{multispace} Y. Yuan, G. Apruzzese, and M. Conti, ``Multi-SpacePhish: Extending the evasion-space of adversarial attacks against phishing website detectors using machine learning,'' \emph{Digit. Threats: Res. Pract.}, vol. 5, no. 2, Art. no. 16, 2024, doi: 10.1145/3638253.
+\bibitem{allagan} J. Allagan et al., ``Robustness, cost, and attack-surface concentration in phishing detection,'' 2026, \emph{arXiv:2603.19204}.
+\bibitem{madry} A. Madry, A. Makelov, L. Schmidt, D. Tsipras, and A. Vladu, ``Towards deep learning models resistant to adversarial attacks,'' in \emph{Proc. Int. Conf. Learn. Represent. (ICLR)}, 2018.
+\bibitem{kant} A. Kantchelian, J. D. Tygar, and A. D. Joseph, ``Evasion and hardening of tree ensemble classifiers,'' in \emph{Proc. 33rd Int. Conf. Mach. Learn. (ICML)}, 2016, pp. 2387--2396.
+\bibitem{chen} H. Chen, H. Zhang, D. Boning, and C.-J. Hsieh, ``Robust decision trees against adversarial examples,'' in \emph{Proc. 36th Int. Conf. Mach. Learn. (ICML)}, 2019.
+\bibitem{andri} M. Andriushchenko and M. Hein, ``Provably robust boosted decision stumps and trees against adversarial attacks,'' in \emph{Adv. Neural Inf. Process. Syst. 32 (NeurIPS)}, 2019, pp. 13017--13028.
+\bibitem{treant} S. Calzavara, C. Lucchese, G. Tolomei, S. A. Abebe, and S. Orlando, ``Treant: Training evasion-aware decision trees,'' \emph{Data Min. Knowl. Discov.}, vol. 34, no. 5, pp. 1390--1420, 2020, doi: 10.1007/s10618-020-00694-9.
+\bibitem{shirazi} H. Shirazi, S. R. Muramudalige, I. Ray, A. P. Jayasumana, and H. Wang, ``Adversarial autoencoder data synthesis for enhancing machine learning-based phishing detection algorithms,'' \emph{IEEE Trans. Services Comput.}, vol. 16, no. 4, pp. 2411--2422, 2023, doi: 10.1109/TSC.2023.3234806.
+\bibitem{gao} Y. Gao, S. Samtani, and A. Shah, ``Improving the adversarial robustness of machine learning-based phishing website detectors: An autoencoder-based auxiliary approach,'' in \emph{Proc. 58th Hawaii Int. Conf. Syst. Sci. (HICSS)}, 2025, doi: 10.24251/hicss.2025.050.
+\bibitem{athalye} A. Athalye, N. Carlini, and D. Wagner, ``Obfuscated gradients give a false sense of security: Circumventing defenses to adversarial examples,'' in \emph{Proc. 35th Int. Conf. Mach. Learn. (ICML)}, 2018, pp. 274--283.
+\bibitem{simonetto} T. Simonetto, S. Dyrmishi, S. Ghamizi, M. Cordy, and Y. Le Traon, ``A unified framework for adversarial attack and defense in constrained feature space,'' in \emph{Proc. 31st Int. Joint Conf. Artif. Intell. (IJCAI)}, 2022, pp. 1313--1319, doi: 10.24963/ijcai.2022/183.
+\bibitem{dyrmishi} S. Dyrmishi, S. Ghamizi, T. Simonetto, Y. Le Traon, and M. Cordy, ``On the empirical effectiveness of unrealistic adversarial hardening against realistic adversarial attacks,'' in \emph{Proc. IEEE Symp. Secur. Privacy (SP)}, 2023, pp. 1384--1400, doi: 10.1109/SP46215.2023.10179316.
+\bibitem{axelsson} S. Axelsson, ``The base-rate fallacy and the difficulty of intrusion detection,'' \emph{ACM Trans. Inf. Syst. Secur.}, vol. 3, no. 3, pp. 186--205, 2000, doi: 10.1145/357830.357849.
+\bibitem{nadeau} C. Nadeau and Y. Bengio, ``Inference for the generalization error,'' \emph{Mach. Learn.}, vol. 52, no. 3, pp. 239--281, 2003, doi: 10.1023/A:1024068626366.
+\bibitem{breiman} L. Breiman, ``Random forests,'' \emph{Mach. Learn.}, vol. 45, no. 1, pp. 5--32, 2001.
+\bibitem{xgb} T. Chen and C. Guestrin, ``XGBoost: A scalable tree boosting system,'' in \emph{Proc. 22nd ACM SIGKDD Int. Conf. Knowl. Discov. Data Min.}, 2016, pp. 785--794.
+\bibitem{lgbm} G. Ke et al., ``LightGBM: A highly efficient gradient boosting decision tree,'' in \emph{Adv. Neural Inf. Process. Syst. 30}, 2017.
+\bibitem{sklearn} F. Pedregosa et al., ``Scikit-learn: Machine learning in Python,'' \emph{J. Mach. Learn. Res.}, vol. 12, pp. 2825--2830, 2011.
+\bibitem{kim} D. Kim et al., ``Security analysis on practices of certificate authorities in the HTTPS phishing ecosystem,'' in \emph{Proc. ACM Asia Conf. Comput. Commun. Secur. (ASIA CCS)}, 2021.
+\end{thebibliography}
+
+\end{document}
